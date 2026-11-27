@@ -16,6 +16,11 @@
 #     書く内容の目安: 何の機器／センサーか、どこにあるか、何を測る／何ができるか、
 #     単位や値の意味、使うときの注意（例: 状態表示が実態とずれることがある）。
 #   - 編集内容は再起動なしで次のリクエストから反映されます。
+#   - history は任意（履歴＝証拠レイヤー）。「参照できる」と「履歴を見せてよい」は
+#     別の許可です。未指定なら off で、履歴ツールからは一切読めません。
+#       history:
+#         level: summary   # off | summary（集計のみ）| full（変化点まで）
+#         attributes: []   # 変化点に含めてよい属性。既定は無し（渡さない）
 entities:
   # 照明 1 件
   - entity_id: light.dummy_living_room_ceiling
@@ -23,11 +28,14 @@ entities:
     area: リビング
     tags: [lighting, living]
 
-  # 温度センサー 1 件
+  # 温度センサー 1 件（履歴の集計まで許可する例）
   - entity_id: sensor.dummy_living_room_temperature
     description: リビングの室温センサー。単位は℃で、人がいる高さに設置されている。
     area: リビング
     tags: [climate]
+    history:
+      level: summary
+      attributes: []
 
   # 人の在不在センサー 1 件
   - entity_id: binary_sensor.dummy_living_room_presence

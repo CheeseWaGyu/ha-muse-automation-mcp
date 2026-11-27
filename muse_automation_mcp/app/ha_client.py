@@ -1,7 +1,7 @@
 """HA REST API クライアント（用途限定）。
 
 汎用プロキシは公開しない。公開メソッドは下記のみ:
-  get_states / render_template / check_config /
+  get_states / render_template / check_config / get_history /
   get_automation_config / create_automation_config / delete_automation_config /
   get_script_config / create_script_config / delete_script_config
 
@@ -101,6 +101,28 @@ class HAClient:
         resp = await self._request("POST", "config/core/check_config")
         self._raise_for(resp)
         return resp.json()
+
+    async def get_history(self, start_iso: str, end_iso: str, entity_id: str,
+                          *, minimal: bool = True) -> list[dict]:
+        """HA REST の history period を 1 entity 分だけ取得し、エントリのリストで返す。
+
+        minimal=True では minimal_response + no_attributes を付け、属性を落として
+        変化点だけを軽く取る（属性が要る entity は呼び出し側が minimal=False で取る）。
+        呼び出し側（app/history.py）がカタログの history.level を必ず確認すること。
+        """
+        params: dict[str, str] = {"filter_entity_id": entity_id, "end_time": end_iso}
+        if minimal:
+            params["minimal_response"] = ""
+            params["no_attributes"] = ""
+        resp = await self._request("GET", f"history/period/{start_iso}", params=params)
+        self._raise_for(resp)
+        data = resp.json()
+        if not isinstance(data, list):
+            return []
+        for series in data:
+            if isinstance(series, list) and series:
+                return [e for e in series if isinstance(e, dict)]
+        return []
 
     # ---- オートメーション config（muse_ のみ） -----------------------------
     async def get_automation_config(self, automation_id: str) -> dict | None:

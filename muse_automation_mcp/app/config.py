@@ -64,6 +64,12 @@ class Settings:
     # helpers_enabled は H1 以降のヘルパー作成系の公開条件に使う（いずれも deploy_enabled も必要）。
     scripts_enabled: bool = False
     helpers_enabled: bool = False
+    # 履歴（証拠レイヤー）: history_enabled が true のときだけ履歴ツール 2 本を公開する。
+    # 遡れる期間と 1 entity あたりの返却点数の上限もここで縛る（カタログ側の
+    # entity 単位 history.level が第1層、こちらが第2層のマスタースイッチ）。
+    history_enabled: bool = False
+    history_max_days: int = 7
+    history_max_points: int = 2000
     backup_generations: int = 20
     log_level: str = "info"
     entity_wait_seconds: float = 10.0
@@ -81,7 +87,7 @@ class Settings:
             f"Settings(mode={self.mode!r}, ha_api_base={self.ha_api_base!r}, "
             f"host={self.host!r}, port={self.port}, mcp_path={self.mcp_path!r}, "
             f"deploy_enabled={self.deploy_enabled}, scripts_enabled={self.scripts_enabled}, "
-            f"helpers_enabled={self.helpers_enabled})"
+            f"helpers_enabled={self.helpers_enabled}, history_enabled={self.history_enabled})"
         )
 
     @property
@@ -144,6 +150,8 @@ def load_settings(
 
     try:
         generations = int(pick("BACKUP_GENERATIONS", "backup_generations", 20))
+        history_max_days = int(pick("HISTORY_MAX_DAYS", "history_max_days", 7))
+        history_max_points = int(pick("HISTORY_MAX_POINTS", "history_max_points", 2000))
         port = int(env.get("PORT", 8099))
         ui_port = int(env.get("UI_PORT", 8100))
         ttl_hours = float(pick("PROPOSAL_TTL_HOURS", "proposal_ttl_hours", 24))
@@ -152,6 +160,8 @@ def load_settings(
         raise ConfigError(f"数値設定が不正です: {e}") from e
     if generations < 1:
         raise ConfigError("backup_generations は 1 以上にしてください")
+    if history_max_days < 1 or history_max_points < 1:
+        raise ConfigError("history_max_days / history_max_points は 1 以上にしてください")
 
     if ui_port == port:
         raise ConfigError("UI_PORT と PORT は別にしてください（承認 UI と MCP は別ポート）")
@@ -178,6 +188,9 @@ def load_settings(
         deploy_enabled=_as_bool(pick("DEPLOY_ENABLED", "deploy_enabled", False)),
         scripts_enabled=_as_bool(pick("SCRIPTS_ENABLED", "scripts_enabled", False)),
         helpers_enabled=_as_bool(pick("HELPERS_ENABLED", "helpers_enabled", False)),
+        history_enabled=_as_bool(pick("HISTORY_ENABLED", "history_enabled", False)),
+        history_max_days=history_max_days,
+        history_max_points=history_max_points,
         backup_generations=generations,
         log_level=str(pick("LOG_LEVEL", "log_level", "info")).lower(),
         # 単体形態では承認 UI は localhost のみ + Basic 認証。アドオンでは Supervisor からのみ受ける

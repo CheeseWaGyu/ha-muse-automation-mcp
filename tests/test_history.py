@@ -1,0 +1,299 @@
+"""履歴（証拠レイヤー、v0.6.0）のテスト。
+
+- カタログの history.level 解析（未指定→off、不正→off）
+- history_enabled によるツール公開の段階開放
+- entity 単位の拒否理由（not_in_catalog / history_not_enabled / summary_only）
+- 集計の計算（数値・閾値区間・バイナリ）、フリーズ／単点スパイク検出
+- input_text のマスク、raw のレベルゲート、間引き、点数上限、期間クランプ
+- 監査にはメタデータだけが残り、値が残らないこと
+"""
+import json
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from app.config import ConfigError, load_settings
+from app.main import build_services
+from app.tools import build_mcp
+from tests.conftest import FakeHelperCollection
+
+pytestmark = pytest.mark.anyio
+
+CATALOG = """
+entities:
+  - entity_id: sensor.living_temp
+    history: {level: full}
+  - entity_id: binary_sensor.living_presence
+    history: {level: summary}
+  - entity_id: light.living_ceiling
+  - entity_id: input_text.muse_note
+    history: {level: full}
+"""
+
+HISTORY_TOOLS = {"summarize_entity_history", "get_entity_history"}
+
+
+def _build(settings, ha, fake, **over):
+    s = replace(settings, history_enabled=True, **over)
+    return build_services(s, ha, helper_collection=FakeHelperCollection(fake)), s
+
+
+@pytest.fixture
+def hist_svc(settings, ha, fake):
+    settings.catalog_path.write_text(CATALOG, encoding="utf-8")
+    return _build(settings, ha, fake)
+
+
+def seed(fake, eid, start, step_seconds, values, attributes=None):
+    fake.history_data[eid] = [
+        {"state": str(v),
+         "last_changed": (start + timedelta(seconds=step_seconds * i)).isoformat(),
+         **({"attributes": attributes} if attributes else {})}
+        for i, v in enumerate(values)
+    ]
+
+
+def by_id(result):
+    return {e["entity_id"]: e for e in result["entities"]}
+
+
+def err_codes(result):
+    return {e["entity_id"]: e["code"] for e in result["errors"] if "entity_id" in e}
+
+
+# ------------------------------------------------------------------ カタログ解析
+async def test_catalog_history_levels(hist_svc):
+    svc, _ = hist_svc
+    allow = svc.catalog.allowlist()
+    assert allow["sensor.living_temp"].history_level == "full"
+    assert allow["binary_sensor.living_presence"].history_level == "summary"
+    assert allow["light.living_ceiling"].history_level == "off"  # 未指定は off
+
+
+async def test_catalog_history_level_in_get_catalog(hist_svc, fake):
+    svc, _ = hist_svc
+    fake.states["input_text.muse_note"] = {"state": "x", "attributes": {}}
+    r = await svc.catalog.get_catalog()
+    by = {e["entity_id"]: e for e in r["entities"]}
+    assert by["sensor.living_temp"]["history_level"] == "full"
+    assert by["light.living_ceiling"]["history_level"] == "off"
+
+
+async def test_catalog_invalid_history_falls_back_to_off(hist_svc, settings):
+    svc, _ = hist_svc
+    settings.catalog_path.write_text(
+        "entities:\n"
+        "  - entity_id: sensor.living_temp\n"
+        "    history: {level: banana}\n"
+        "  - entity_id: light.living_ceiling\n"
+        "    history: yes\n",
+        encoding="utf-8")
+    allow = svc.catalog.allowlist()
+    assert allow["sensor.living_temp"].history_level == "off"
+    assert allow["light.living_ceiling"].history_level == "off"
+
+
+async def test_catalog_history_attributes_parsed(hist_svc, settings):
+    svc, _ = hist_svc
+    settings.catalog_path.write_text(
+        "entities:\n"
+        "  - entity_id: sensor.living_temp\n"
+        "    history: {level: full, attributes: [unit_of_measurement]}\n",
+        encoding="utf-8")
+    entry = svc.catalog.allowlist()["sensor.living_temp"]
+    assert entry.history_attributes == ("unit_of_measurement",)
+
+
+# ------------------------------------------------------------------ 設定と公開面
+def test_history_config_defaults_and_env(tmp_path):
+    base = {"HA_URL": "http://h:8123", "HA_TOKEN": "x" * 20}
+    s = load_settings(base, tmp_path / "none.json")
+    assert s.history_enabled is False
+    assert s.history_max_days == 7
+    assert s.history_max_points == 2000
+    s = load_settings({**base, "HISTORY_ENABLED": "true", "HISTORY_MAX_DAYS": "3",
+                       "HISTORY_MAX_POINTS": "50"}, tmp_path / "none.json")
+    assert s.history_enabled is True
+    assert s.history_max_days == 3
+    assert s.history_max_points == 50
+    with pytest.raises(ConfigError):
+        load_settings({**base, "HISTORY_MAX_DAYS": "0"}, tmp_path / "none.json")
+
+
+async def test_history_tools_gated_by_flag(settings, svc, hist_svc):
+    names_off = {t.name for t in await build_mcp(settings, svc).list_tools()}
+    assert not (HISTORY_TOOLS & names_off)
+    hsvc, hs = hist_svc
+    names_on = {t.name for t in await build_mcp(hs, hsvc).list_tools()}
+    assert HISTORY_TOOLS <= names_on
+
+
+# ------------------------------------------------------------------ 拒否理由
+async def test_summarize_denial_reasons(hist_svc, fake):
+    svc, _ = hist_svc
+    seed(fake, "binary_sensor.living_presence", datetime.now(timezone.utc) - timedelta(hours=2),
+         3600, ["on", "off", "on"])
+    r = await svc.history.summarize(
+        ["sensor.unknown_thing", "light.living_ceiling", "binary_sensor.living_presence"],
+        hours_back=3)
+    codes = err_codes(r)
+    assert codes["sensor.unknown_thing"] == "not_in_catalog"
+    assert codes["light.living_ceiling"] == "history_not_enabled"
+    assert "binary_sensor.living_presence" in by_id(r)  # 他の entity は失敗させない
+
+
+async def test_get_history_level_gating(hist_svc, fake):
+    svc, _ = hist_svc
+    now = datetime.now(timezone.utc)
+    r = await svc.history.get_history(
+        ["binary_sensor.living_presence", "light.living_ceiling", "sensor.nope"],
+        (now - timedelta(hours=1)).isoformat(), now.isoformat())
+    codes = err_codes(r)
+    assert codes["binary_sensor.living_presence"] == "summary_only"
+    assert codes["light.living_ceiling"] == "history_not_enabled"
+    assert codes["sensor.nope"] == "not_in_catalog"
+    assert r["entities"] == []
+
+
+# ------------------------------------------------------------------ 集計
+async def test_numeric_summary_and_threshold(hist_svc, fake):
+    svc, _ = hist_svc
+    base = datetime.now(timezone.utc) - timedelta(hours=2, minutes=30)
+    seed(fake, "sensor.living_temp", base, 3600, [10, 20, 30])
+    r = await svc.history.summarize(["sensor.living_temp"], hours_back=3, thresholds=[17.0])
+    e = by_id(r)["sensor.living_temp"]
+    assert e["kind"] == "numeric"
+    assert e["count"] == 3 and e["min"] == 10 and e["max"] == 30
+    assert e["mean"] == 20 and e["median"] == 20
+    assert e["first"] == 10 and e["last"] == 30
+    th = e["thresholds"][0]
+    assert th["threshold"] == 17.0
+    assert th["below_seconds"] == pytest.approx(3600, abs=5)
+    assert len(th["intervals"]) == 1
+    assert e["quality"]["frozen"] is False
+
+
+async def test_binary_summary(hist_svc, fake):
+    svc, _ = hist_svc
+    base = datetime.now(timezone.utc) - timedelta(hours=2, minutes=30)
+    seed(fake, "binary_sensor.living_presence", base, 3600, ["on", "off", "on"])
+    r = await svc.history.summarize(["binary_sensor.living_presence"], hours_back=3)
+    e = by_id(r)["binary_sensor.living_presence"]
+    assert e["kind"] == "binary"
+    assert e["transitions"] == 2
+    assert e["duration_seconds"]["on"] == pytest.approx(5400, abs=10)
+    assert e["duration_seconds"]["off"] == pytest.approx(3600, abs=10)
+    assert e["daily_first_on"]  # 日ごとの初回 on がある
+
+
+async def test_freeze_detection(hist_svc, fake):
+    svc, _ = hist_svc
+    base = datetime.now(timezone.utc) - timedelta(hours=71, minutes=30)
+    seed(fake, "sensor.living_temp", base, 3600, [21.0] * 72)
+    r = await svc.history.summarize(["sensor.living_temp"], hours_back=72, bucket="1h")
+    e = by_id(r)["sensor.living_temp"]
+    assert e["quality"]["frozen"] is True
+    assert e["quality"]["frozen_seconds"] >= 71 * 3600
+
+
+async def test_spike_detection(hist_svc, fake):
+    svc, _ = hist_svc
+    base = datetime.now(timezone.utc) - timedelta(hours=2, minutes=45)
+    seed(fake, "sensor.living_temp", base, 1800, [20, 20.5, 20, 0, 20.5, 20, 20.5])
+    r = await svc.history.summarize(["sensor.living_temp"], hours_back=3)
+    e = by_id(r)["sensor.living_temp"]
+    assert len(e["spikes"]) == 1
+    assert e["spikes"][0]["value"] == 0
+
+
+# ------------------------------------------------------------------ マスク
+async def test_input_text_masked_everywhere(hist_svc, fake):
+    svc, _ = hist_svc
+    now = datetime.now(timezone.utc)
+    seed(fake, "input_text.muse_note", now - timedelta(hours=2, minutes=30), 3600,
+         ["top-secret-1", "top-secret-2", "top-secret-1"])
+    r = await svc.history.summarize(["input_text.muse_note"], hours_back=3)
+    dumped = json.dumps(r, ensure_ascii=False)
+    assert "top-secret" not in dumped
+    e = by_id(r)["input_text.muse_note"]
+    assert e["kind"] == "masked" and e["transitions"] == 2
+    r2 = await svc.history.get_history(
+        ["input_text.muse_note"], (now - timedelta(hours=3)).isoformat(), now.isoformat())
+    dumped2 = json.dumps(r2, ensure_ascii=False)
+    assert "top-secret" not in dumped2
+    pts = by_id(r2)["input_text.muse_note"]["points"]
+    assert pts and all(p["state"] == "***" for p in pts)
+
+
+# ------------------------------------------------------------------ raw 履歴
+async def test_get_history_raw_and_attributes(hist_svc, settings, fake):
+    svc, _ = hist_svc
+    now = datetime.now(timezone.utc)
+    seed(fake, "sensor.living_temp", now - timedelta(hours=2), 3600, [20, 21],
+         attributes={"unit_of_measurement": "°C", "internal_id": 42})
+    start, end = (now - timedelta(hours=3)).isoformat(), now.isoformat()
+    r = await svc.history.get_history(["sensor.living_temp"], start, end)
+    pts = by_id(r)["sensor.living_temp"]["points"]
+    assert [p["state"] for p in pts] == ["20", "21"]
+    assert all("attributes" not in p for p in pts)  # 許可が無ければ属性は付かない
+    # カタログで属性を許可すると、そのキーだけが付く
+    settings.catalog_path.write_text(
+        "entities:\n  - entity_id: sensor.living_temp\n"
+        "    history: {level: full, attributes: [unit_of_measurement]}\n",
+        encoding="utf-8")
+    r = await svc.history.get_history(["sensor.living_temp"], start, end)
+    pts = by_id(r)["sensor.living_temp"]["points"]
+    assert pts[0]["attributes"] == {"unit_of_measurement": "°C"}
+
+
+async def test_get_history_downsampling(hist_svc, fake):
+    svc, _ = hist_svc
+    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    start = now - timedelta(hours=2)
+    seed(fake, "sensor.living_temp", start, 600, list(range(13)))  # 10分間隔・13点
+    r = await svc.history.get_history(
+        ["sensor.living_temp"], start.isoformat(), now.isoformat(), granularity="1h")
+    pts = by_id(r)["sensor.living_temp"]["points"]
+    assert len(pts) == 3  # 1時間バケット × 3
+    assert pts[0]["state"] == "5"   # バケット内の最後の点
+    assert pts[1]["state"] == "11"
+    assert pts[2]["state"] == "12"
+
+
+async def test_get_history_point_cap(settings, ha, fake):
+    settings.catalog_path.write_text(CATALOG, encoding="utf-8")
+    svc, _ = _build(settings, ha, fake, history_max_points=3)
+    now = datetime.now(timezone.utc)
+    seed(fake, "sensor.living_temp", now - timedelta(hours=2), 600, list(range(10)))
+    r = await svc.history.get_history(
+        ["sensor.living_temp"], (now - timedelta(hours=3)).isoformat(), now.isoformat())
+    e = by_id(r)["sensor.living_temp"]
+    assert len(e["points"]) == 3
+    assert e["truncated"] is True
+
+
+async def test_window_clamping(hist_svc, fake):
+    svc, s = hist_svc
+    r = await svc.history.summarize(["sensor.living_temp"], hours_back=24 * 30)
+    assert r["window"]["window_clamped"] is True
+    assert r["window"]["hours"] == s.history_max_days * 24
+    now = datetime.now(timezone.utc)
+    r2 = await svc.history.get_history(
+        ["sensor.living_temp"], (now - timedelta(days=30)).isoformat(), now.isoformat())
+    assert r2["window"]["window_clamped"] is True
+    start = datetime.fromisoformat(r2["window"]["start"])
+    assert (now - start) == pytest.approx(timedelta(days=s.history_max_days),
+                                           abs=timedelta(seconds=2))
+
+
+# ------------------------------------------------------------------ 監査
+async def test_audit_logs_metadata_only(hist_svc, settings, fake):
+    svc, s = hist_svc
+    base = datetime.now(timezone.utc) - timedelta(hours=1, minutes=30)
+    seed(fake, "sensor.living_temp", base, 3600, [99.9, 98.8])
+    await svc.history.summarize(["sensor.living_temp"], hours_back=3)
+    text = s.audit_path.read_text(encoding="utf-8")
+    assert "summarize_entity_history" in text
+    assert "sensor.living_temp" in text
+    assert "99.9" not in text and "98.8" not in text  # 値は残さない

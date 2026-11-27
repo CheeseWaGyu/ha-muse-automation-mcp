@@ -16,6 +16,29 @@ ENTITY_ID_RE = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
 
 MAX_DESCRIPTION_LEN = 1000
 
+# 履歴（証拠レイヤー）の許可レベル。「参照できる」と「履歴を見せてよい」は別の許可。
+# 未指定・不正値はすべて off（fail-safe）。
+HISTORY_LEVELS = ("off", "summary", "full")
+
+
+def _parse_history(it: dict, i: int) -> tuple[str, tuple[str, ...]]:
+    """`history:` キーを (level, attributes) に正規化する。不正な形は off に倒す。"""
+    raw = it.get("history")
+    if raw is None:
+        return "off", ()
+    if not isinstance(raw, dict):
+        log.warning("entities[%d] の history を無視: マップである必要があります", i)
+        return "off", ()
+    level = raw.get("level", "off")
+    if level not in HISTORY_LEVELS:
+        log.warning("entities[%d] の history.level を無視: 不正な値 %r（off として扱います）", i, level)
+        level = "off"
+    attrs = raw.get("attributes") or []
+    if not isinstance(attrs, list):
+        log.warning("entities[%d] の history.attributes を無視: リストである必要があります", i)
+        attrs = []
+    return level, tuple(str(a) for a in attrs if isinstance(a, str))
+
 
 @dataclass(frozen=True)
 class AllowEntry:
@@ -25,6 +48,8 @@ class AllowEntry:
     # YAML コメントは読み手（Muse）に届かないため、「この entity が具体的に何か」を
     # 自然言語で渡す説明はコメントではなく値として持つ。get_catalog がそのまま返す。
     description: str | None = None
+    history_level: str = "off"
+    history_attributes: tuple[str, ...] = ()
 
 
 def _parse(raw) -> dict[str, AllowEntry]:
@@ -56,7 +81,9 @@ def _parse(raw) -> dict[str, AllowEntry]:
                 log.warning("entities[%d] の description を %d 文字に切り詰めました", i, MAX_DESCRIPTION_LEN)
                 description = description[:MAX_DESCRIPTION_LEN]
             description = description or None
-        out[eid] = AllowEntry(eid, str(area) if area else None, tuple(str(t) for t in tags), description)
+        level, hist_attrs = _parse_history(it, i)
+        out[eid] = AllowEntry(eid, str(area) if area else None, tuple(str(t) for t in tags),
+                              description, history_level=level, history_attributes=hist_attrs)
     return out
 
 
@@ -126,6 +153,7 @@ class CatalogService:
                 "area": area,
                 "state": state_value,
                 "tags": list(entry.tags),
+                "history_level": entry.history_level,
             }
             if include_attributes:
                 item["device_class"] = attrs.get("device_class")

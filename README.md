@@ -8,7 +8,7 @@ AI エージェント（Muse）は HA の長期アクセストークン（LLAT�
 - 公開: Tailscale Service（HTTPS）。HA の 8123 は公開しません
 - 実装: Python 3.12+ / 公式 `mcp` SDK（FastMCP, **1.x 系にピン留め**）/ httpx / pydantic / PyYAML
 
-## ツール（最大 17 個: オートメーション 7 + スクリプト 5 + ヘルパー 5）
+## ツール（最大 19 個: オートメーション 7 + スクリプト 5 + ヘルパー 5 + 履歴 2）
 
 | ツール | 種別 | 内容 |
 |---|---|---|
@@ -29,10 +29,43 @@ AI エージェント（Muse）は HA の長期アクセストークン（LLAT�
 | `list_managed_helpers` | 読取 | 管理台帳に作成記録があり実体と state があるヘルパーの一覧 |
 | `deploy_helper` | 提案 | ヘルパー作成の「承認待ち提案」を作るだけ（`helpers_enabled` + `deploy_enabled` のときだけ公開） |
 | `delete_managed_helper` | 提案 | 台帳にあるヘルパーの「削除の承認待ち提案」を作るだけ（同条件で公開） |
+| `summarize_entity_history` | 読取 | 承認済み entity の履歴をサーバー側で集計して返す（`history_enabled` のときだけ公開。下記「履歴」参照） |
+| `get_entity_history` | 読取 | 承認済み（level: full）entity の履歴の変化点を返す（同条件で公開） |
 
 **承認・却下は MCP ツールにありません**（Muse からは実行できません）。
 書込系 3 ツールは `DEPLOY_ENABLED=true` のときだけ公開されます（**既定は無効**。無効時はツール一覧にも出ません）。
 汎用 HA API プロキシ・任意サービス呼び出し・ファイル読み書き・シェル実行のツールはありません。
+
+### 履歴（証拠レイヤー、v0.6.0）
+
+オートメーション設計の根拠として、**所有者が承認した entity の履歴だけ**を読むための読み取り専用ツールです。
+Varco 等の外部連携は使わず、HA 公式の history API を Supervisor 経由で読みます。承認は3層です。
+
+1. **カタログ（entity 単位）**: `entity_catalog.yaml` の各 entity に `history: {level: off|summary|full, attributes: [...]}` を書きます。
+   「オートメーションから参照できる」と「履歴を見せてよい」は別の許可で、**未指定は off**（履歴は一切読めません）。
+   不正な level や形は off に倒れます。`get_entity_catalog` の各 entity に `history_level` が付きます。
+   `attributes` は変化点に含めてよい属性の列挙で、既定は空（属性は渡しません）。
+2. **アドオン設定（マスタースイッチ）**: `history_enabled`（既定 false。OFF の間は履歴ツール自体が一覧に出ません）、
+   `history_max_days`（既定 7、遡れる上限）、`history_max_points`（既定 2000、1 entity あたりの返却点数上限）。
+   環境変数 `HISTORY_ENABLED` / `HISTORY_MAX_DAYS` / `HISTORY_MAX_POINTS` でも指定できます。
+3. **リクエスト単位**: 期間・粒度は上限でクランプされ、`window_clamped` で知らせます。
+   監査ログには entity_id・期間・粒度・件数だけを残し、**値は残しません**。
+
+- `summarize_entity_history(entity_ids, hours_back=72, bucket="1h", thresholds=None)`:
+  生ログではなくサーバー側集計を返します。数値センサーは count / min / max / 平均 / 中央値 / 最初 / 最後と、
+  thresholds を渡した場合は「閾値未満だった秒数と区間」。バイナリ・カテゴリ状態は状態ごとの滞在時間と遷移回数
+  （バイナリは日ごとの初回 on・最終 off も）。データ品質として最長欠測ギャップ、unavailable の割合、
+  **フリーズ検出**（同一値が「2バケット分」かつ「窓の50%」以上継続）、**単点スパイク検出**
+  （前後が近いのに単独で大きく外れた点）も返します。対象外の entity は全体を失敗させず、
+  entity 単位で `not_in_catalog` / `history_not_enabled` を返します。
+- `get_entity_history(entity_ids, start, end, granularity="raw")`:
+  level: **full** の entity だけが対象です（summary は `summary_only` エラー）。
+  granularity は raw / 5min / 1h で、5min・1h はバケット内の最後の点に間引きます。
+  返すのは state と時刻（＋カタログで許可された属性）だけです。点数が上限を超えたら `truncated: true` で打ち切ります。
+- **マスク**: `input_text` の値は履歴でも一切返しません。集計では遷移回数だけ、raw では全点を `"***"` にします
+  （カタログ・ヘルパー一覧のマスク方針と同一）。
+- **実効上限**: 通常履歴は HA の recorder 保持期間（既定10日）で消えるため、`history_max_days` を
+  それより大きくしても、残っている範囲までしか返りません。
 
 ### スクリプト／ヘルパー拡張（段階導入）
 
@@ -133,8 +166,8 @@ entity の改名などで参照が古いままになっていないかの確認�
 │   ├── config.yaml / Dockerfile / run.sh
 │   ├── requirements.txt         # 依存はピン留め
 │   ├── entity_catalog.sample.yaml / policy.sample.yaml
-│   └── app/                     # config, auth, ha_client, catalog, policy, validation, deployer, proposals, scripts, ui, backup, audit, tools, main
-├── tests/                       # モック HA を使う単体テスト（151 件）
+│   └── app/                     # config, auth, ha_client, catalog, policy, validation, deployer, proposals, scripts, helpers, history, ui, backup, audit, tools, main
+├── tests/                       # モック HA を使う単体テスト（186 件）
 └── docs/                        # DESIGN.md / VERIFICATION.md / NOTES.md
 ```
 
@@ -302,7 +335,7 @@ ID はサーバーが `muse_<alias の slug>_<ランダム 6 桁>` で生成し�
 
 ```bash
 pip install -r requirements-dev.txt
-pytest -q          # 151 件。認証 / カタログ / 検証 / create-only / ロールバック / ツール公開面 / 承認フロー
+pytest -q          # 186 件。認証 / カタログ / 検証 / create-only / ロールバック / ツール公開面 / 承認フロー / 履歴集計
 ```
 
 ## 関連ドキュメント

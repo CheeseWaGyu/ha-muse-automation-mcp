@@ -12,6 +12,9 @@ delete_managed_script）は Phase S2 で、SCRIPTS_ENABLED + DEPLOY_ENABLED の
 定義読み戻し（v0.5.5）: get_automation_definition を常時公開する。管理対象
 （muse_ 始まり）のオートメーションの現在の定義をそのまま返す読み取り専用ツールで、
 内部的には削除提案のスナップショット用に既にある Deployer.current_definition を使う。
+履歴（証拠レイヤー、v0.6.0）: summarize_entity_history / get_entity_history の
+2 ツールは HISTORY_ENABLED=true のときだけ公開する（読み取り専用）。
+どちらもカタログで history.level が承認された entity だけが対象。
 """
 from __future__ import annotations
 
@@ -61,6 +64,7 @@ class Services:
     helper_validator: Any = None
     helper_manager: Any = None
     helper_deployer: Any = None
+    history: Any = None
 
 
 INSTRUCTIONS = (
@@ -87,6 +91,10 @@ INSTRUCTIONS = (
     "deploy_helper / delete_managed_helper が公開されている場合は、それらも承認待ち提案を作るだけで、"
     "結果は list_managed_helpers の proposals で確認してください。"
     "削除できるのは管理台帳に作成記録があるヘルパーだけです。"
+    "履歴ツール（summarize_entity_history / get_entity_history）が公開されている場合は、"
+    "オートメーション設計の根拠として承認済み entity の履歴集計・変化点を読めます。"
+    "対象はカタログで history.level が summary / full に設定された entity だけです"
+    "（get_entity_catalog の history_level で確認してください）。"
 )
 
 
@@ -112,7 +120,7 @@ def build_mcp(settings: Settings, svc: Services) -> FastMCP:
         include_attributes: bool = True,
     ) -> dict[str, Any]:
         """許可リストに載っている entity だけを返す（フィルタは AND、各配列内は OR）。
-        各要素: entity_id, friendly_name, description, area, state, tags（include_attributes=true なら device_class, unit_of_measurement も）。
+        各要素: entity_id, friendly_name, description, area, state, tags, history_level（off / summary / full。履歴ツールで読める範囲。未設定は off）（include_attributes=true なら device_class, unit_of_measurement も）。
         description はカタログ YAML の `description:` の値で、その entity が具体的に何なのかを
         自然言語で説明したもの（未記入なら null）。entity を選ぶ判断材料として使うこと。"""
         return await svc.catalog.get_catalog(domains, areas, tags, include_attributes)
@@ -229,6 +237,42 @@ def build_mcp(settings: Settings, svc: Services) -> FastMCP:
             out["proposals"] = [p for p in svc.proposals.summaries()
                                 if str(p.get("kind", "")).startswith("helper_")]
         return out
+
+    # ---- 履歴（証拠レイヤー）: history_enabled のときだけ公開（読み取り専用） ----
+    if settings.history_enabled and svc.history is not None:
+
+        @mcp.tool()
+        async def summarize_entity_history(
+            entity_ids: list[str],
+            hours_back: float = 72,
+            bucket: str = "1h",
+            thresholds: list[float] | None = None,
+        ) -> dict[str, Any]:
+            """承認済み entity の履歴をサーバー側で集計して返す（読み取り専用）。
+
+            対象はカタログで history.level が summary / full の entity だけ。
+            それ以外は entity 単位で not_in_catalog / history_not_enabled を返す。
+            数値センサーは min/max/平均/中央値と閾値未満の区間、バイナリ・カテゴリは
+            状態ごとの滞在時間と遷移回数、加えて欠測・フリーズ・単点スパイク等の
+            データ品質も返す。input_text の値は返さない（遷移回数のみ）。
+            期間は history_max_days でクランプされる。"""
+            return await svc.history.summarize(entity_ids, hours_back, bucket, thresholds)
+
+        @mcp.tool()
+        async def get_entity_history(
+            entity_ids: list[str],
+            start: str,
+            end: str,
+            granularity: str = "raw",
+        ) -> dict[str, Any]:
+            """承認済み entity の履歴の変化点を返す（読み取り専用）。
+
+            対象はカタログで history.level が full の entity だけ（summary は
+            summary_only エラー）。granularity は raw / 5min / 1h で、5min・1h は
+            バケット内の最後の点に間引く。返すのは state と時刻だけで、属性は
+            カタログの history.attributes に列挙されたものだけ。input_text は全点マスク。
+            1 entity あたり history_max_points 点で打ち切り、truncated で知らせる。"""
+            return await svc.history.get_history(entity_ids, start, end, granularity)
 
     if settings.deploy_enabled and settings.helpers_enabled:
 

@@ -1,6 +1,8 @@
 import json
 import re
+from datetime import datetime
 from pathlib import Path
+from urllib.parse import unquote
 
 import httpx
 import pytest
@@ -49,6 +51,8 @@ class FakeHA:
                                              "sequence": [{"action": "persistent_notification.create",
                                                            "data": {"title": "x", "message": "y"}}]}}
         self.areas = {"sensor.living_temp": "リビング"}
+        # 履歴データ: entity_id -> [{"state": ..., "last_changed": ISO, "attributes": {...}}]
+        self.history_data: dict[str, list[dict]] = {}
         self.check_result = {"result": "valid", "errors": None}
         self.create_entity = True      # False: POST しても entity が出ない
         self.mangle_on_store = False   # True: 保存内容を改変（読み戻し不一致）
@@ -71,6 +75,23 @@ class FakeHA:
             return httpx.Response(200, text=json.dumps({i: self.areas.get(i) for i in ids}))
         if path == "config/core/check_config" and m == "POST":
             return httpx.Response(200, json=self.check_result)
+        mh = re.fullmatch(r"history/period/(.+)", path)
+        if mh and m == "GET":
+            start = datetime.fromisoformat(unquote(mh.group(1)))
+            end_raw = req.url.params.get("end_time")
+            end = datetime.fromisoformat(end_raw) if end_raw else None
+            eid = req.url.params.get("filter_entity_id", "")
+            no_attrs = "no_attributes" in req.url.params
+            series = []
+            for e in self.history_data.get(eid, []):
+                t = datetime.fromisoformat(e["last_changed"])
+                if t < start or (end is not None and t > end):
+                    continue
+                item = {"entity_id": eid, "state": e["state"], "last_changed": e["last_changed"]}
+                if not no_attrs and e.get("attributes"):
+                    item["attributes"] = e["attributes"]
+                series.append(item)
+            return httpx.Response(200, json=[series])
         mm = re.fullmatch(r"config/automation/config/(.+)", path)
         if mm:
             aid = mm.group(1)
