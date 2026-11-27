@@ -304,22 +304,131 @@ async def test_entities_per_call_cap(settings, ha, fake):
     assert r2["errors"][0]["code"] == "invalid_entities"
 
 
-async def test_fetch_cap_and_flag_both_tools(settings, ha, fake):
+async def test_too_dense_rejected_both_tools(settings, ha, fake):
+    """上限超過は切り捨て集計ではなく history_too_dense エラー（v0.6.2）。"""
     settings.catalog_path.write_text(CATALOG, encoding="utf-8")
     svc, _ = _build(settings, ha, fake, history_max_fetch_points=4)
     now = datetime.now(timezone.utc)
     seed(fake, "sensor.living_temp", now - timedelta(hours=2), 600, list(range(10)))
     r = await svc.history.summarize(["sensor.living_temp"], hours_back=3)
-    e = by_id(r)["sensor.living_temp"]
-    assert e["fetch_truncated"] is True
-    assert e["fetched_points"] == 10 and e["processed_points"] == 4
-    assert e["count"] == 4  # 処理した先頭4点だけが集計対象
+    assert by_id(r) == {}  # 部分データで集計しない
+    err = [e for e in r["errors"] if e.get("entity_id") == "sensor.living_temp"][0]
+    assert err["code"] == "history_too_dense"
+    assert err["cap"] == 4 and err["seen_points"] == 10
     r2 = await svc.history.get_history(
         ["sensor.living_temp"], (now - timedelta(hours=3)).isoformat(), now.isoformat())
-    e2 = by_id(r2)["sensor.living_temp"]
-    assert e2["fetch_truncated"] is True
-    assert e2["fetched_points"] == 10 and e2["processed_points"] == 4
-    assert len(e2["points"]) == 4
+    assert by_id(r2) == {}  # 部分データは返さない
+    err2 = [e for e in r2["errors"] if e.get("entity_id") == "sensor.living_temp"][0]
+    assert err2["code"] == "history_too_dense"
+    assert err2["cap"] == 4 and err2["seen_points"] == 10
+
+
+async def test_too_dense_stops_fetching_further_chunks(settings, ha, fake):
+    """上限を超えたら残りのチャンクは取得しない（先頭チャンクで打ち止め）。"""
+    settings.catalog_path.write_text(CATALOG, encoding="utf-8")
+    svc, _ = _build(settings, ha, fake, history_max_fetch_points=100)
+    now = datetime.now(timezone.utc)
+    # 72時間窓のうち最初の24時間チャンクだけで上限を超える密度にする
+    seed(fake, "sensor.living_temp", now - timedelta(hours=71), 60,
+         list(range(2000)))
+    fake.calls.clear()
+    r = await svc.history.summarize(["sensor.living_temp"], hours_back=72)
+    err = [e for e in r["errors"] if e.get("entity_id") == "sensor.living_temp"][0]
+    assert err["code"] == "history_too_dense"
+    history_calls = [c for c in fake.calls if c[1].startswith("history/period")]
+    assert len(history_calls) == 1  # 2つ目以降のチャンクは取りに行っていない
+
+
+async def test_chunk_boundary_point_not_duplicated(hist_svc, fake):
+    """チャンク境界（開始+24h）上の点は、両端 inclusive でも1回だけ数える。"""
+    svc, _ = hist_svc
+    start = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=48)
+    end = start + timedelta(hours=48)
+    seam = start + timedelta(hours=24)
+    fake.history_data["sensor.living_temp"] = [
+        {"state": "10", "last_changed": start.isoformat()},
+        {"state": "20", "last_changed": seam.isoformat()},   # 境界上の点
+        {"state": "30", "last_changed": (seam + timedelta(hours=12)).isoformat()},
+        {"state": "40", "last_changed": (end - timedelta(hours=1)).isoformat()},
+    ]
+    r = await svc.history.get_history(
+        ["sensor.living_temp"], start.isoformat(), end.isoformat())
+    pts = by_id(r)["sensor.living_temp"]["points"]
+    assert [p["state"] for p in pts] == ["10", "20", "30", "40"]  # 20 が重複しない
+    times = [p["t"] for p in pts]
+    assert times == sorted(times)  # 時系列順が保たれる
+
+
+async def test_thresholds_validation(hist_svc, fake):
+    svc, _ = hist_svc
+    base = datetime.now(timezone.utc) - timedelta(hours=1, minutes=30)
+    seed(fake, "sensor.living_temp", base, 3600, [10, 20])
+    for bad in ([1, 2, 3, 4, 5, 6], [float("nan")], [float("inf")], ["17"], [True]):
+        r = await svc.history.summarize(["sensor.living_temp"], hours_back=3,
+                                        thresholds=bad)
+        assert r["entities"] == []
+        assert r["errors"][0]["code"] == "invalid_thresholds", bad
+    r = await svc.history.summarize(["sensor.living_temp"], hours_back=3,
+                                    thresholds=[5.0, 15.0, 25.0, 35.0, 45.0])
+    assert len(by_id(r)["sensor.living_temp"]["thresholds"]) == 5  # 5件までは通る
+
+
+async def test_bucket_held_value_without_points(hist_svc, fake):
+    """バケット内に変化点が無くても、継続中の値がそのバケットの min/max/mean。"""
+    svc, _ = hist_svc
+    aligned = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    # 窓の前半に1点だけ置き、その値が窓の終わりまで継続する
+    seed(fake, "sensor.living_temp", aligned - timedelta(hours=2), 3600, [42])
+    r = await svc.history.summarize(["sensor.living_temp"], hours_back=3, bucket="1h")
+    buckets = by_id(r)["sensor.living_temp"]["buckets"]
+    # 点のあるバケットより後のバケット（点なし）でも 42 が保持値として出る
+    later = [b for b in buckets
+             if datetime.fromisoformat(b["start"]) > aligned - timedelta(hours=2)]
+    assert later, "継続値だけのバケットがあるはず"
+    for b in later:
+        assert b["min"] == 42 and b["max"] == 42
+        assert b["time_weighted_mean"] == pytest.approx(42.0)
+
+
+async def test_bucket_carried_in_extreme(hist_svc, fake):
+    """バケット開始時点の継続値が極値なら min/max に含まれる（従来バグの回帰）。"""
+    svc, _ = hist_svc
+    aligned = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    # aligned-3h に 100、aligned-1h30m に 5。[-2h,-1h) のバケットは
+    # 継続値 100 で始まり途中で 5 に落ちる → max は 100 でなければならない
+    fake.history_data["sensor.living_temp"] = [
+        {"state": "100", "last_changed": (aligned - timedelta(hours=3)).isoformat()},
+        {"state": "5", "last_changed": (aligned - timedelta(hours=1, minutes=30)).isoformat()},
+    ]
+    r = await svc.history.summarize(["sensor.living_temp"], hours_back=4, bucket="1h")
+    buckets = {b["start"]: b for b in by_id(r)["sensor.living_temp"]["buckets"]}
+    target = buckets[(aligned - timedelta(hours=2)).isoformat()]
+    assert target["max"] == 100
+    assert target["min"] == 5
+
+
+async def test_scale_20000_points_buckets_thresholds(hist_svc, fake):
+    """20,000点級でも単一パス集計が完走し、妥当な値を返す（スケール確認）。"""
+    svc, _ = hist_svc
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(hours=72)
+    step = timedelta(hours=72) / 20000
+    fake.history_data["sensor.living_temp"] = [
+        {"state": str(float(i % 97)),
+         "last_changed": (start + step * i).isoformat()}
+        for i in range(20000)
+    ]
+    # 49.75h / 15min = 200 バケット（上限ちょうど）。窓内の点は上限 fetch 20000 未満
+    r = await svc.history.summarize(
+        ["sensor.living_temp"], hours_back=49.75, bucket="15min",
+        thresholds=[10.0, 30.0, 50.0, 70.0, 90.0])
+    e = by_id(r)["sensor.living_temp"]
+    assert e["kind"] == "numeric"
+    assert e["count"] > 10000
+    assert e["min"] == 0.0 and e["max"] == 96.0
+    assert len(e["buckets"]) >= 190
+    assert len(e["thresholds"]) == 5
+    assert e["time_weighted_mean"] is not None
 
 
 async def test_threshold_interval_cap(hist_svc, fake):
@@ -394,6 +503,18 @@ def test_new_config_defaults_and_validation(tmp_path):
         load_settings({**base, "HISTORY_MAX_ENTITIES": "0"}, tmp_path / "none.json")
     with pytest.raises(ConfigError):
         load_settings({**base, "HISTORY_MAX_FETCH_POINTS": "0"}, tmp_path / "none.json")
+    # ハード上限（v0.6.2）: 範囲外は ConfigError
+    for key, bad in (("HISTORY_MAX_DAYS", "31"), ("HISTORY_MAX_POINTS", "10001"),
+                     ("HISTORY_MAX_ENTITIES", "51"),
+                     ("HISTORY_MAX_FETCH_POINTS", "99"),
+                     ("HISTORY_MAX_FETCH_POINTS", "100001")):
+        with pytest.raises(ConfigError):
+            load_settings({**base, key: bad}, tmp_path / "none.json")
+    # ハード上限ちょうどは通る
+    s = load_settings({**base, "HISTORY_MAX_DAYS": "30", "HISTORY_MAX_POINTS": "10000",
+                       "HISTORY_MAX_ENTITIES": "50",
+                       "HISTORY_MAX_FETCH_POINTS": "100000"}, tmp_path / "none.json")
+    assert s.history_max_days == 30 and s.history_max_fetch_points == 100000
 
 
 # ------------------------------------------------------------------ 監査

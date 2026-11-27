@@ -259,6 +259,10 @@ def build_mcp(settings: Settings, svc: Services) -> FastMCP:
             数値の mean / median は点ベース（記録された各変化点が等しい重み）で、
             状態の継続時間で重み付けした平均は time_weighted_mean として返す。
             bucket を指定するとバケット別の集計（buckets）も返す。
+            thresholds は最大5件まで（有限な数値のみ）。
+            取得は最大24時間のチャンクに分割して行い、累積点数が
+            history_max_fetch_points を超えた entity は history_too_dense
+            エラーにして、部分データでの集計はしない。
             データ源は HA の短期履歴（history/period）のみ。実効期間は
             min(history_max_days, HA の recorder 保持期間) で、history_max_days を
             大きくしても長期統計には切り替わらない（結果に source: history_period）。"""
@@ -278,6 +282,9 @@ def build_mcp(settings: Settings, svc: Services) -> FastMCP:
             バケット内の最後の点に間引く。返すのは state と時刻だけで、属性は
             カタログの history.attributes に列挙されたものだけ。input_text は全点マスク。
             1 entity あたり history_max_points 点で打ち切り、truncated で知らせる。
+            取得は最大24時間のチャンクに分割して行い、累積点数が
+            history_max_fetch_points を超えた entity は history_too_dense
+            エラーにして、部分データは返さない。
             データ源は HA の短期履歴（history/period）のみ。実効期間は
             min(history_max_days, HA の recorder 保持期間) で、history_max_days を
             大きくしても長期統計には切り替わらない（結果に source: history_period）。"""

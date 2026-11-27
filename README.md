@@ -36,7 +36,7 @@ AI エージェント（Muse）は HA の長期アクセストークン（LLAT�
 書込系 3 ツールは `DEPLOY_ENABLED=true` のときだけ公開されます（**既定は無効**。無効時はツール一覧にも出ません）。
 汎用 HA API プロキシ・任意サービス呼び出し・ファイル読み書き・シェル実行のツールはありません。
 
-### 履歴（証拠レイヤー、v0.6.0 / 監査対応 v0.6.1）
+### 履歴（証拠レイヤー、v0.6.0 / 監査対応 v0.6.1 / 再監査対応 v0.6.2）
 
 オートメーション設計の根拠として、**所有者が承認した entity の履歴だけ**を読むための読み取り専用ツールです。
 Varco 等の外部連携は使わず、HA 公式の history API を Supervisor 経由で読みます。承認は3層です。
@@ -53,11 +53,20 @@ min(`history_max_days`, HA の recorder 保持期間) で、`history_max_days` �
 2. **アドオン設定（マスタースイッチ）**: `history_enabled`（既定 false。OFF の間は履歴ツール自体が一覧に出ません）、
    `history_max_days`（既定 7、遡れる上限）、`history_max_points`（既定 2000、1 entity あたりの返却点数上限）。
    環境変数 `HISTORY_ENABLED` / `HISTORY_MAX_DAYS` / `HISTORY_MAX_POINTS` でも指定できます。
-   **処理量の上限（v0.6.1）**: 返却サイズだけでなく処理量自体も縛ります。`history_max_entities`
+   **処理量の上限（v0.6.1 / v0.6.2）**: 返却サイズだけでなく処理量自体も縛ります。`history_max_entities`
    （既定 10、1回の呼び出しで扱う entity 数の上限。超過は呼び出し全体のエラー）、
-   `history_max_fetch_points`（既定 20000、HA から取得して処理する点数の entity あたり上限。
-   超過分は処理せず `fetch_truncated: true` と取得／処理件数を結果に付けます）。
+   `history_max_fetch_points`（既定 20000、後述のチャンク取得の過程で効く処理上限）。
    環境変数 `HISTORY_MAX_ENTITIES` / `HISTORY_MAX_FETCH_POINTS` でも指定できます。
+   設定値にはハード上限があります（`history_max_days` ≤30、`history_max_points` ≤10000、
+   `history_max_entities` ≤50、`history_max_fetch_points` は 100〜100000。範囲外は起動時エラー）。
+   **チャンク取得と拒否の意味論（v0.6.2）**: 取得は最大24時間のチャンクに分割して行い、
+   チャンクを足すたびに累積点数を数えます。累積が `history_max_fetch_points` を超えた時点で
+   残りのチャンクは取得せず、その entity は `history_too_dense` エラー（上限と、
+   その時点で見た点数を含む）になります。**切り捨てた部分データで集計したり
+   点を返したりはしません**（部分集計が全期間の値に見えるのを防ぐため）。
+   超過の見込み量は最大で「上限を超えたチャンク1回分」までです。なお
+   `history_max_fetch_points` はチャンク分割取得の過程で効く**処理上限**であり、
+   単一の HA 応答（1チャンク分）のサイズそのものを保証するものではありません。
 3. **リクエスト単位**: 期間・粒度は上限でクランプされ、`window_clamped` で知らせます。
    監査ログには entity_id・期間・粒度・件数だけを残し、**値は残しません**。
 
@@ -65,12 +74,15 @@ min(`history_max_days`, HA の recorder 保持期間) で、`history_max_days` �
   生ログではなくサーバー側集計を返します。数値センサーは count / min / max / 平均 / 中央値 / 最初 / 最後と、
   thresholds を渡した場合は「閾値未満だった秒数・区間・**時間割合 `below_fraction`**（数値として
   カバーできた時間に対する比率、0〜1。区間リストは100件で打ち切り `intervals_truncated` で知らせます）」。
+  thresholds は**最大5件**までで、有限な数値以外（NaN・無限大・数値でない値）はエラーになります。
   **統計の意味（v0.6.1 で明示）**: `mean` / `median` は**点ベース**です（記録された各変化点が等しい重み。
   変化が多い時間帯の値が強く反映されます）。状態が続いた時間で重み付けした平均は
   **`time_weighted_mean`** として別に返します（unavailable / unknown の区間は重みから除外）。
   `bucket` を指定すると数値センサーにはバケット別の集計 `buckets`（バケットごとの点ベース mean /
   time_weighted_mean / min / max）も付きます（バケット数は上限200、超過は entity 単位で
-  `bucket_limit_exceeded` エラー）。バイナリ・カテゴリ状態は状態ごとの滞在時間と遷移回数
+  `bucket_limit_exceeded` エラー）。バケットの min / max は、そのバケットに重なった**保持区間**から
+  求めます。バケット開始時点で継続中だった値や、バケット内で保持された全ての値が対象です
+  （バケット内に変化点が無いバケットでも、継続中の値が min / max / 平均になります）。バイナリ・カテゴリ状態は状態ごとの滞在時間と遷移回数
   （バイナリは日ごとの初回 on・最終 off も）。データ品質として最長欠測ギャップ、unavailable の割合、
   **フリーズ検出**（同一値が「2バケット分」かつ「窓の50%」以上継続）、**単点スパイク検出**
   （前後が近いのに単独で大きく外れた点）も返します。対象外の entity は全体を失敗させず、
@@ -352,7 +364,7 @@ ID はサーバーが `muse_<alias の slug>_<ランダム 6 桁>` で生成し�
 
 ```bash
 pip install -r requirements-dev.txt
-pytest -q          # 194 件。認証 / カタログ / 検証 / create-only / ロールバック / ツール公開面 / 承認フロー / 履歴集計
+pytest -q          # 200 件。認証 / カタログ / 検証 / create-only / ロールバック / ツール公開面 / 承認フロー / 履歴集計
 ```
 
 ## 関連ドキュメント

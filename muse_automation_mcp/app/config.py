@@ -70,8 +70,11 @@ class Settings:
     history_enabled: bool = False
     history_max_days: int = 7
     history_max_points: int = 2000
-    # 処理量の上限（監査対応 v0.6.1）: 返却サイズだけでなく、1回の呼び出しで
-    # 扱う entity 数と、HA から取得して処理する点数自体にも上限を設ける。
+    # 処理量の上限（監査対応 v0.6.1 / 再監査対応 v0.6.2）: 返却サイズだけでなく、
+    # 1回の呼び出しで扱う entity 数と、チャンク分割取得の過程で処理する点数にも
+    # 上限を設ける。各値にはハード上限があり（load_settings で検証）、
+    # history_max_days ≤30 / history_max_points ≤10000 /
+    # history_max_entities ≤50 / history_max_fetch_points は 100〜100000。
     history_max_entities: int = 10
     history_max_fetch_points: int = 20000
     backup_generations: int = 20
@@ -166,10 +169,17 @@ def load_settings(
         raise ConfigError(f"数値設定が不正です: {e}") from e
     if generations < 1:
         raise ConfigError("backup_generations は 1 以上にしてください")
-    if history_max_days < 1 or history_max_points < 1:
-        raise ConfigError("history_max_days / history_max_points は 1 以上にしてください")
-    if history_max_entities < 1 or history_max_fetch_points < 1:
-        raise ConfigError("history_max_entities / history_max_fetch_points は 1 以上にしてください")
+    # 履歴の設定にはハード上限も設ける（v0.6.2、再監査対応）。設定値と入力値の
+    # 組み合わせで処理量が際限なく大きくなるのを防ぐため、config.yaml の
+    # schema 範囲と一致させ、上限超は ConfigError にする。
+    if not 1 <= history_max_days <= 30:
+        raise ConfigError("history_max_days は 1〜30 にしてください")
+    if not 1 <= history_max_points <= 10000:
+        raise ConfigError("history_max_points は 1〜10000 にしてください")
+    if not 1 <= history_max_entities <= 50:
+        raise ConfigError("history_max_entities は 1〜50 にしてください")
+    if not 100 <= history_max_fetch_points <= 100000:
+        raise ConfigError("history_max_fetch_points は 100〜100000 にしてください")
 
     if ui_port == port:
         raise ConfigError("UI_PORT と PORT は別にしてください（承認 UI と MCP は別ポート）")

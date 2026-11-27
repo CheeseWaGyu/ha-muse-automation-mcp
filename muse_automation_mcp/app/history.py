@@ -18,14 +18,21 @@ input_text の state は既存方針（catalog.py / helpers.py のマスク）�
 history_max_days を大きくしても長期統計（recorder statistics）には
 切り替わらない。長期統計対応は将来課題。
 
-処理量の上限（v0.6.1）: 1回の呼び出しの entity 数は history_max_entities、
-HA から取得して処理する点数は entity あたり history_max_fetch_points で縛る。
+処理量の上限: 1回の呼び出しの entity 数は history_max_entities で縛る。
+取得は最大24時間のチャンクに分割して行い（v0.6.2）、チャンクを足すたびに
+累積点数を数え、history_max_fetch_points を超えた時点で残りのチャンクの
+取得を中止して entity 単位の history_too_dense エラーにする。切り捨てた
+部分データで集計・返却は絶対にしない（部分集計が全期間の値に見える事故を
+防ぐため）。超過の見込み量は最大で「上限を超えたチャンク1回分」まで。
+history_max_fetch_points はチャンク分割取得の過程で効く処理上限であり、
+単一の HA 応答サイズそのものの保証ではない。
 数値集計の mean / median は点ベース（記録された変化点が等しく重みを持つ）。
 継続時間で重み付けした平均は time_weighted_mean として別に返す。
 """
 from __future__ import annotations
 
 import logging
+import math
 import statistics
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -44,6 +51,18 @@ GRANULARITIES = {"raw": None, "5min": 300, "1h": 3600}
 SOURCE = "history_period"
 MAX_THRESHOLD_INTERVALS = 100
 MAX_BUCKETS = 200
+MAX_THRESHOLDS = 5
+FETCH_CHUNK = timedelta(hours=24)
+
+
+class HistoryTooDenseError(Exception):
+    """チャンク取得の途中で累積点数が処理上限を超えた（部分集計はしない）。"""
+
+    def __init__(self, cap: int, seen_points: int):
+        super().__init__(
+            f"履歴が密です: {seen_points} 点で上限 {cap} 点を超えました")
+        self.cap = cap
+        self.seen_points = seen_points
 
 
 def _parse_ts(value: Any) -> datetime | None:
@@ -76,19 +95,10 @@ class HistoryService:
         self._audit = audit
 
     # ---- 取得 -------------------------------------------------------------
-    async def _fetch(self, entry: AllowEntry, start: datetime, end: datetime,
-                     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        """正規化した点列 [{t: datetime, state: str, attributes: dict}] を時刻順で返す。
-
-        属性はカタログの history.attributes に列挙されたキーだけに絞る。
-        input_text は属性を一切付けない（状態値のマスクと同方針）。
-        処理量の上限: 取得点が history_max_fetch_points を超えたら時系列の
-        先頭から上限までだけを処理し、fetch_truncated と件数を情報として返す。
-        """
-        domain = entry.entity_id.split(".", 1)[0]
-        allowed_attrs: tuple[str, ...] = () if domain == "input_text" else entry.history_attributes
-        raw = await self._ha.get_history(_iso(start), _iso(end), entry.entity_id,
-                                         minimal=not allowed_attrs)
+    @staticmethod
+    def _normalize(raw: list[dict], allowed_attrs: tuple[str, ...],
+                   ) -> list[dict[str, Any]]:
+        """HA の生エントリを {t, state, attributes} の点に正規化し時刻順にする。"""
         points: list[dict[str, Any]] = []
         for e in raw:
             ts = _parse_ts(e.get("last_changed") or e.get("last_updated")
@@ -100,13 +110,45 @@ class HistoryService:
             kept = {k: attrs[k] for k in allowed_attrs if isinstance(attrs, dict) and k in attrs}
             points.append({"t": ts, "state": str(state), "attributes": kept})
         points.sort(key=lambda p: p["t"])
-        fetched = len(points)
-        truncated = fetched > self._s.history_max_fetch_points
-        if truncated:
-            points = points[: self._s.history_max_fetch_points]
-        info = {"fetched_points": fetched, "processed_points": len(points),
-                "fetch_truncated": truncated}
-        return points, info
+        return points
+
+    async def _fetch(self, entry: AllowEntry, start: datetime, end: datetime,
+                     ) -> list[dict[str, Any]]:
+        """正規化した点列 [{t: datetime, state: str, attributes: dict}] を時刻順で返す。
+
+        属性はカタログの history.attributes に列挙されたキーだけに絞る。
+        input_text は属性を一切付けない（状態値のマスクと同方針）。
+
+        チャンク取得（v0.6.2、再監査対応）: 窓を最大24時間のチャンクに分け、
+        チャンクごとに取得して累積する。累積点数が history_max_fetch_points を
+        超えた時点で残りのチャンクは取得せず HistoryTooDenseError を送出する
+        （呼び出し側は entity 単位の history_too_dense エラーにする）。
+        切り捨てた部分データで集計・返却はしない。
+        チャンク境界は HA API が両端 inclusive のため、境界上の点が重複し得る。
+        (timestamp, state) が同一の点は継ぎ目での重複として取り除く。
+        """
+        domain = entry.entity_id.split(".", 1)[0]
+        allowed_attrs: tuple[str, ...] = () if domain == "input_text" else entry.history_attributes
+        cap = self._s.history_max_fetch_points
+        points: list[dict[str, Any]] = []
+        seen_keys: set[tuple[datetime, str]] = set()
+        chunk_start = start
+        while chunk_start < end:
+            chunk_end = min(chunk_start + FETCH_CHUNK, end)
+            raw = await self._ha.get_history(_iso(chunk_start), _iso(chunk_end),
+                                             entry.entity_id,
+                                             minimal=not allowed_attrs)
+            for p in self._normalize(raw, allowed_attrs):
+                key = (p["t"], p["state"])
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                points.append(p)
+            if len(points) > cap:
+                raise HistoryTooDenseError(cap, len(points))
+            chunk_start = chunk_end
+        points.sort(key=lambda p: p["t"])
+        return points
 
     def _gate(self, entity_ids: list[str], need_full: bool,
               ) -> tuple[dict[str, AllowEntry], list[dict[str, Any]]]:
@@ -136,6 +178,14 @@ class HistoryService:
         if bucket not in BUCKETS:
             return {"entities": [], "errors": [{"code": "invalid_bucket",
                                                 "message": f"bucket は {sorted(BUCKETS)} のいずれかです"}]}
+        if thresholds is not None:
+            bad = (not isinstance(thresholds, list)
+                   or len(thresholds) > MAX_THRESHOLDS
+                   or any(isinstance(t, bool) or not isinstance(t, (int, float))
+                          or not math.isfinite(t) for t in thresholds))
+            if bad:
+                return {"entities": [], "errors": [{"code": "invalid_thresholds",
+                                                    "message": f"thresholds は最大 {MAX_THRESHOLDS} 件の有限な数値です"}]}
         if not entity_ids or len(entity_ids) > self._s.history_max_entities:
             return {"entities": [], "errors": [{"code": "invalid_entities",
                                                 "message": f"entity_ids は 1〜{self._s.history_max_entities} 件です（history_max_entities）"}]}
@@ -158,14 +208,20 @@ class HistoryService:
                                           f"（窓 {hours}h / bucket {bucket}）。bucket を大きくするか期間を短くしてください"})
                 continue
             try:
-                points, fetch_info = await self._fetch(entry, start, end)
+                points = await self._fetch(entry, start, end)
+            except HistoryTooDenseError as e:
+                errors.append({"entity_id": eid, "code": "history_too_dense",
+                               "message": "履歴が密すぎるため集計しませんでした"
+                                          "（部分データでの集計はしません）。"
+                                          "期間を短くするか history_max_fetch_points を上げてください",
+                               "cap": e.cap, "seen_points": e.seen_points})
+                continue
             except HAError as e:
                 errors.append({"entity_id": eid, "code": "ha_error", "message": str(e)})
                 continue
-            counts[eid] = fetch_info["processed_points"]
+            counts[eid] = len(points)
             ent = self._summarize_entity(eid, points, start, end,
                                          BUCKETS[bucket], thresholds or [])
-            ent.update(fetch_info)
             out.append(ent)
         self._audit.write("summarize_entity_history", None, "ok",
                           detail={"entity_ids": list(entity_ids), "hours_back": hours,
@@ -273,47 +329,74 @@ class HistoryService:
     def _numeric_buckets(points: list[dict], segments: list[tuple[datetime, datetime, str]],
                          start: datetime, end: datetime,
                          bucket_seconds: int) -> list[dict[str, Any]]:
-        """バケット別の数値集計。mean はバケット内点ベース、time_weighted_mean は継続時間加重。"""
+        """バケット別の数値集計（単一パス、v0.6.2 で再監査対応）。
+
+        点と保持区間をそれぞれ1回だけ走査し、バケット境界で区間を分割しながら
+        バケット別アキュムレータ（点の count/sum、時間加重の sum/継続時間、
+        min/max）へ配る。バケットごとに全点・全区間を再走査しない。
+        mean はバケット内点ベース、time_weighted_mean は継続時間加重。
+        min / max はバケットに重なった保持区間から求める。したがってバケット
+        開始時点で継続中だった値（バケット内に変化点が無くても）や、バケット
+        内で保持された全ての値が極値の候補になる。変化点の値自体も、その瞬間
+        に保持される値として min / max に含める。
+        """
+        acc: dict[int, dict[str, Any]] = {}
+
+        def acc_for(key: int) -> dict[str, Any]:
+            return acc.setdefault(key, {"count": 0, "sum": 0.0, "wsum": 0.0,
+                                        "wdur": 0.0, "min": None, "max": None})
+
+        def add_extreme(a: dict[str, Any], v: float) -> None:
+            a["min"] = v if a["min"] is None else min(a["min"], v)
+            a["max"] = v if a["max"] is None else max(a["max"], v)
+
+        for p in points:
+            if p["state"] in UNAVAILABLE:
+                continue
+            try:
+                v = float(p["state"])
+            except ValueError:
+                continue
+            a = acc_for(int(p["t"].timestamp()) // bucket_seconds)
+            a["count"] += 1
+            a["sum"] += v
+            add_extreme(a, v)
+        for t0, t1, st in segments:
+            if st in UNAVAILABLE:
+                continue
+            try:
+                v = float(st)
+            except ValueError:
+                continue
+            cur = t0
+            while cur < t1:
+                key = int(cur.timestamp()) // bucket_seconds
+                bend = datetime.fromtimestamp((key + 1) * bucket_seconds,
+                                              tz=timezone.utc)
+                seg_end = min(t1, bend)
+                dur = (seg_end - cur).total_seconds()
+                if dur > 0:
+                    a = acc_for(key)
+                    a["wsum"] += v * dur
+                    a["wdur"] += dur
+                    add_extreme(a, v)
+                cur = seg_end
         out: list[dict[str, Any]] = []
-        first_key = int(start.timestamp()) // bucket_seconds
-        last_key = int(end.timestamp()) // bucket_seconds
-        for key in range(first_key, last_key + 1):
+        for key in sorted(acc):
             b0 = max(datetime.fromtimestamp(key * bucket_seconds, tz=timezone.utc), start)
             b1 = min(datetime.fromtimestamp((key + 1) * bucket_seconds, tz=timezone.utc), end)
             if b1 <= b0:
                 continue
-            point_vals: list[float] = []
-            for p in points:
-                if b0 <= p["t"] < b1 and p["state"] not in UNAVAILABLE:
-                    try:
-                        point_vals.append(float(p["state"]))
-                    except ValueError:
-                        pass
-            weighted = 0.0
-            dur_total = 0.0
-            held_vals: list[float] = []
-            for t0, t1, st in segments:
-                lo, hi = max(t0, b0), min(t1, b1)
-                if hi <= lo or st in UNAVAILABLE:
-                    continue
-                try:
-                    v = float(st)
-                except ValueError:
-                    continue
-                dur = (hi - lo).total_seconds()
-                weighted += v * dur
-                dur_total += dur
-                held_vals.append(v)
-            if not point_vals and not held_vals:
+            a = acc[key]
+            if not a["count"] and not a["wdur"]:
                 continue
-            ref = point_vals if point_vals else held_vals
             out.append({
                 "start": _iso(b0),
-                "mean": (sum(point_vals) / len(point_vals)) if point_vals
-                        else (weighted / dur_total if dur_total else None),
-                "time_weighted_mean": (weighted / dur_total) if dur_total > 0 else None,
-                "min": min(ref),
-                "max": max(ref),
+                "mean": (a["sum"] / a["count"]) if a["count"]
+                        else (a["wsum"] / a["wdur"] if a["wdur"] else None),
+                "time_weighted_mean": (a["wsum"] / a["wdur"]) if a["wdur"] > 0 else None,
+                "min": a["min"],
+                "max": a["max"],
             })
         return out
 
@@ -436,7 +519,14 @@ class HistoryService:
         bucket_s = GRANULARITIES[granularity]
         for eid, entry in ok.items():
             try:
-                points, fetch_info = await self._fetch(entry, start, end)
+                points = await self._fetch(entry, start, end)
+            except HistoryTooDenseError as e:
+                errors.append({"entity_id": eid, "code": "history_too_dense",
+                               "message": "履歴が密すぎるため返しませんでした"
+                                          "（部分データは返しません）。"
+                                          "期間を短くするか history_max_fetch_points を上げてください",
+                               "cap": e.cap, "seen_points": e.seen_points})
+                continue
             except HAError as e:
                 errors.append({"entity_id": eid, "code": "ha_error", "message": str(e)})
                 continue
@@ -446,7 +536,7 @@ class HistoryService:
                 rows = rows[: self._s.history_max_points]
             counts[eid] = len(rows)
             out.append({"entity_id": eid, "source": SOURCE, "points": rows,
-                        "truncated": truncated, **fetch_info})
+                        "truncated": truncated})
         self._audit.write("get_entity_history", None, "ok",
                           detail={"entity_ids": list(entity_ids),
                                   "start": _iso(start), "end": _iso(end),

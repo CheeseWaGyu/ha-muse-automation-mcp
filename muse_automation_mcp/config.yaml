@@ -1,5 +1,5 @@
 name: "Muse Automation MCP"
-version: "0.6.1"
+version: "0.6.2"
 slug: "muse_automation_mcp"
 description: "Add-only MCP server: an AI agent proposes muse_* automations; they are deployed only after you approve them in HA"
 url: "https://github.com/CheeseWaGyu/ha-muse-automation-mcp"
@@ -43,10 +43,10 @@ schema:
   scripts_enabled: bool
   helpers_enabled: bool
   history_enabled: bool
-  history_max_days: int(1,90)
-  history_max_points: int(1,20000)
-  history_max_entities: int(1,100)
-  history_max_fetch_points: int(1,200000)
+  history_max_days: int(1,30)
+  history_max_points: int(1,10000)
+  history_max_entities: int(1,50)
+  history_max_fetch_points: int(100,100000)
   backup_generations: int(1,500)
   log_level: list(debug|info|warning|error)
   proposal_ttl_hours: int(1,168)
