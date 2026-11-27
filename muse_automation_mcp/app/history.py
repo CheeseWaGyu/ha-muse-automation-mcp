@@ -12,6 +12,16 @@
 input_text の state は既存方針（catalog.py / helpers.py のマスク）と同様に
 一切返さない: 集計では遷移回数だけ、raw では全点を "***" にする。
 監査には entity_id・期間・粒度・件数だけを残し、値は残さない。
+
+データ源は HA の短期履歴（history/period API）のみ（v0.6.1 で明示）。
+実効期間は min(history_max_days, HA の recorder 保持期間) で、
+history_max_days を大きくしても長期統計（recorder statistics）には
+切り替わらない。長期統計対応は将来課題。
+
+処理量の上限（v0.6.1）: 1回の呼び出しの entity 数は history_max_entities、
+HA から取得して処理する点数は entity あたり history_max_fetch_points で縛る。
+数値集計の mean / median は点ベース（記録された変化点が等しく重みを持つ）。
+継続時間で重み付けした平均は time_weighted_mean として別に返す。
 """
 from __future__ import annotations
 
@@ -31,7 +41,9 @@ MASKED = "***"
 UNAVAILABLE = ("unavailable", "unknown")
 BUCKETS = {"5min": 300, "15min": 900, "1h": 3600, "6h": 21600, "1d": 86400}
 GRANULARITIES = {"raw": None, "5min": 300, "1h": 3600}
-MAX_ENTITIES_PER_CALL = 20
+SOURCE = "history_period"
+MAX_THRESHOLD_INTERVALS = 100
+MAX_BUCKETS = 200
 
 
 def _parse_ts(value: Any) -> datetime | None:
@@ -65,11 +77,13 @@ class HistoryService:
 
     # ---- 取得 -------------------------------------------------------------
     async def _fetch(self, entry: AllowEntry, start: datetime, end: datetime,
-                     ) -> list[dict[str, Any]]:
+                     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """正規化した点列 [{t: datetime, state: str, attributes: dict}] を時刻順で返す。
 
         属性はカタログの history.attributes に列挙されたキーだけに絞る。
         input_text は属性を一切付けない（状態値のマスクと同方針）。
+        処理量の上限: 取得点が history_max_fetch_points を超えたら時系列の
+        先頭から上限までだけを処理し、fetch_truncated と件数を情報として返す。
         """
         domain = entry.entity_id.split(".", 1)[0]
         allowed_attrs: tuple[str, ...] = () if domain == "input_text" else entry.history_attributes
@@ -86,7 +100,13 @@ class HistoryService:
             kept = {k: attrs[k] for k in allowed_attrs if isinstance(attrs, dict) and k in attrs}
             points.append({"t": ts, "state": str(state), "attributes": kept})
         points.sort(key=lambda p: p["t"])
-        return points
+        fetched = len(points)
+        truncated = fetched > self._s.history_max_fetch_points
+        if truncated:
+            points = points[: self._s.history_max_fetch_points]
+        info = {"fetched_points": fetched, "processed_points": len(points),
+                "fetch_truncated": truncated}
+        return points, info
 
     def _gate(self, entity_ids: list[str], need_full: bool,
               ) -> tuple[dict[str, AllowEntry], list[dict[str, Any]]]:
@@ -116,9 +136,9 @@ class HistoryService:
         if bucket not in BUCKETS:
             return {"entities": [], "errors": [{"code": "invalid_bucket",
                                                 "message": f"bucket は {sorted(BUCKETS)} のいずれかです"}]}
-        if not entity_ids or len(entity_ids) > MAX_ENTITIES_PER_CALL:
+        if not entity_ids or len(entity_ids) > self._s.history_max_entities:
             return {"entities": [], "errors": [{"code": "invalid_entities",
-                                                "message": f"entity_ids は 1〜{MAX_ENTITIES_PER_CALL} 件です"}]}
+                                                "message": f"entity_ids は 1〜{self._s.history_max_entities} 件です（history_max_entities）"}]}
         max_hours = self._s.history_max_days * 24
         clamped = bool(hours_back and hours_back > max_hours)
         hours = min(max(hours_back or 0, 0), max_hours)
@@ -130,19 +150,28 @@ class HistoryService:
         ok, errors = self._gate(entity_ids, need_full=False)
         out: list[dict[str, Any]] = []
         counts: dict[str, int] = {}
+        n_buckets = int(hours * 3600 / BUCKETS[bucket]) + 1
         for eid, entry in ok.items():
+            if n_buckets > MAX_BUCKETS:
+                errors.append({"entity_id": eid, "code": "bucket_limit_exceeded",
+                               "message": f"バケット数が上限 {MAX_BUCKETS} を超えます"
+                                          f"（窓 {hours}h / bucket {bucket}）。bucket を大きくするか期間を短くしてください"})
+                continue
             try:
-                points = await self._fetch(entry, start, end)
+                points, fetch_info = await self._fetch(entry, start, end)
             except HAError as e:
                 errors.append({"entity_id": eid, "code": "ha_error", "message": str(e)})
                 continue
-            counts[eid] = len(points)
-            out.append(self._summarize_entity(eid, points, start, end,
-                                              BUCKETS[bucket], thresholds or []))
+            counts[eid] = fetch_info["processed_points"]
+            ent = self._summarize_entity(eid, points, start, end,
+                                         BUCKETS[bucket], thresholds or [])
+            ent.update(fetch_info)
+            out.append(ent)
         self._audit.write("summarize_entity_history", None, "ok",
                           detail={"entity_ids": list(entity_ids), "hours_back": hours,
                                   "bucket": bucket, "points": counts})
-        return {"window": {"start": _iso(start), "end": _iso(end), "hours": hours,
+        return {"source": SOURCE,
+                "window": {"start": _iso(start), "end": _iso(end), "hours": hours,
                            "window_clamped": clamped},
                 "entities": out, "errors": errors}
 
@@ -151,7 +180,7 @@ class HistoryService:
                           thresholds: list[float]) -> dict[str, Any]:
         domain = eid.split(".", 1)[0]
         window_s = (end - start).total_seconds()
-        base: dict[str, Any] = {"entity_id": eid, "points": len(points)}
+        base: dict[str, Any] = {"entity_id": eid, "points": len(points), "source": SOURCE}
         quality = self._quality(points, start, end, bucket_seconds)
         base["quality"] = quality
         if domain == "input_text":
@@ -184,10 +213,15 @@ class HistoryService:
             base["count"] = len(values)
             base["min"] = min(values)
             base["max"] = max(values)
+            # mean / median は点ベース（各変化点が等しい重み）。
+            # 継続時間で重み付けした平均は time_weighted_mean。
             base["mean"] = sum(values) / len(values)
             base["median"] = statistics.median(values)
             base["first"] = values[0]
             base["last"] = values[-1]
+            base["time_weighted_mean"] = self._time_weighted_mean(segments)
+            base["buckets"] = self._numeric_buckets(points, segments, start, end,
+                                                    bucket_seconds)
             if thresholds:
                 base["thresholds"] = [
                     self._below_threshold(segments, t) for t in thresholds
@@ -215,19 +249,94 @@ class HistoryService:
         return base
 
     @staticmethod
+    def _time_weighted_mean(segments: list[tuple[datetime, datetime, str]]) -> float | None:
+        """状態が続いた時間で重み付けした平均。
+
+        unavailable / unknown の区間は重みから除外する（その割合は quality 側で報告）。
+        数値として解釈できる区間の合計時間が 0 なら None。
+        """
+        weighted = 0.0
+        total_dur = 0.0
+        for t0, t1, st in segments:
+            if st in UNAVAILABLE:
+                continue
+            try:
+                v = float(st)
+            except ValueError:
+                continue
+            dur = max((t1 - t0).total_seconds(), 0.0)
+            weighted += v * dur
+            total_dur += dur
+        return (weighted / total_dur) if total_dur > 0 else None
+
+    @staticmethod
+    def _numeric_buckets(points: list[dict], segments: list[tuple[datetime, datetime, str]],
+                         start: datetime, end: datetime,
+                         bucket_seconds: int) -> list[dict[str, Any]]:
+        """バケット別の数値集計。mean はバケット内点ベース、time_weighted_mean は継続時間加重。"""
+        out: list[dict[str, Any]] = []
+        first_key = int(start.timestamp()) // bucket_seconds
+        last_key = int(end.timestamp()) // bucket_seconds
+        for key in range(first_key, last_key + 1):
+            b0 = max(datetime.fromtimestamp(key * bucket_seconds, tz=timezone.utc), start)
+            b1 = min(datetime.fromtimestamp((key + 1) * bucket_seconds, tz=timezone.utc), end)
+            if b1 <= b0:
+                continue
+            point_vals: list[float] = []
+            for p in points:
+                if b0 <= p["t"] < b1 and p["state"] not in UNAVAILABLE:
+                    try:
+                        point_vals.append(float(p["state"]))
+                    except ValueError:
+                        pass
+            weighted = 0.0
+            dur_total = 0.0
+            held_vals: list[float] = []
+            for t0, t1, st in segments:
+                lo, hi = max(t0, b0), min(t1, b1)
+                if hi <= lo or st in UNAVAILABLE:
+                    continue
+                try:
+                    v = float(st)
+                except ValueError:
+                    continue
+                dur = (hi - lo).total_seconds()
+                weighted += v * dur
+                dur_total += dur
+                held_vals.append(v)
+            if not point_vals and not held_vals:
+                continue
+            ref = point_vals if point_vals else held_vals
+            out.append({
+                "start": _iso(b0),
+                "mean": (sum(point_vals) / len(point_vals)) if point_vals
+                        else (weighted / dur_total if dur_total else None),
+                "time_weighted_mean": (weighted / dur_total) if dur_total > 0 else None,
+                "min": min(ref),
+                "max": max(ref),
+            })
+        return out
+
+    @staticmethod
     def _below_threshold(segments: list[tuple[datetime, datetime, str]],
                          threshold: float) -> dict[str, Any]:
         total = 0.0
+        covered = 0.0
         intervals: list[dict[str, str]] = []
         open_start: datetime | None = None
         last_end: datetime | None = None
         for t0, t1, st in segments:
+            dur = max((t1 - t0).total_seconds(), 0.0)
             try:
-                below = float(st) < threshold
+                v = float(st)
+                is_numeric = st not in UNAVAILABLE
             except ValueError:
-                below = False
+                v, is_numeric = 0.0, False
+            if is_numeric:
+                covered += dur
+            below = is_numeric and v < threshold
             if below:
-                total += max((t1 - t0).total_seconds(), 0.0)
+                total += dur
                 if open_start is None:
                     open_start = t0
                 last_end = t1
@@ -236,7 +345,12 @@ class HistoryService:
                 open_start = None
         if open_start is not None:
             intervals.append({"start": _iso(open_start), "end": _iso(last_end)})
-        return {"threshold": threshold, "below_seconds": total, "intervals": intervals}
+        truncated = len(intervals) > MAX_THRESHOLD_INTERVALS
+        if truncated:
+            intervals = intervals[:MAX_THRESHOLD_INTERVALS]
+        return {"threshold": threshold, "below_seconds": total,
+                "below_fraction": (total / covered) if covered > 0 else 0.0,
+                "intervals": intervals, "intervals_truncated": truncated}
 
     @staticmethod
     def _spikes(points: list[dict], values: list[float]) -> list[dict[str, Any]]:
@@ -305,9 +419,9 @@ class HistoryService:
         if granularity not in GRANULARITIES:
             return {"entities": [], "errors": [{"code": "invalid_granularity",
                                                 "message": f"granularity は {sorted(GRANULARITIES)} のいずれかです"}]}
-        if not entity_ids or len(entity_ids) > MAX_ENTITIES_PER_CALL:
+        if not entity_ids or len(entity_ids) > self._s.history_max_entities:
             return {"entities": [], "errors": [{"code": "invalid_entities",
-                                                "message": f"entity_ids は 1〜{MAX_ENTITIES_PER_CALL} 件です"}]}
+                                                "message": f"entity_ids は 1〜{self._s.history_max_entities} 件です（history_max_entities）"}]}
         start, end = parse_iso(start_s), parse_iso(end_s)
         if start is None or end is None or end <= start:
             return {"entities": [], "errors": [{"code": "invalid_window",
@@ -322,7 +436,7 @@ class HistoryService:
         bucket_s = GRANULARITIES[granularity]
         for eid, entry in ok.items():
             try:
-                points = await self._fetch(entry, start, end)
+                points, fetch_info = await self._fetch(entry, start, end)
             except HAError as e:
                 errors.append({"entity_id": eid, "code": "ha_error", "message": str(e)})
                 continue
@@ -331,12 +445,14 @@ class HistoryService:
             if truncated:
                 rows = rows[: self._s.history_max_points]
             counts[eid] = len(rows)
-            out.append({"entity_id": eid, "points": rows, "truncated": truncated})
+            out.append({"entity_id": eid, "source": SOURCE, "points": rows,
+                        "truncated": truncated, **fetch_info})
         self._audit.write("get_entity_history", None, "ok",
                           detail={"entity_ids": list(entity_ids),
                                   "start": _iso(start), "end": _iso(end),
                                   "granularity": granularity, "points": counts})
-        return {"window": {"start": _iso(start), "end": _iso(end),
+        return {"source": SOURCE,
+                "window": {"start": _iso(start), "end": _iso(end),
                            "window_clamped": clamped},
                 "entities": out, "errors": errors}
 

@@ -36,10 +36,15 @@ AI エージェント（Muse）は HA の長期アクセストークン（LLAT�
 書込系 3 ツールは `DEPLOY_ENABLED=true` のときだけ公開されます（**既定は無効**。無効時はツール一覧にも出ません）。
 汎用 HA API プロキシ・任意サービス呼び出し・ファイル読み書き・シェル実行のツールはありません。
 
-### 履歴（証拠レイヤー、v0.6.0）
+### 履歴（証拠レイヤー、v0.6.0 / 監査対応 v0.6.1）
 
 オートメーション設計の根拠として、**所有者が承認した entity の履歴だけ**を読むための読み取り専用ツールです。
 Varco 等の外部連携は使わず、HA 公式の history API を Supervisor 経由で読みます。承認は3層です。
+
+**データ源の範囲（v0.6.1 で明示）**: データ源は HA の短期履歴（history/period API）のみです。
+長期統計（recorder statistics）経路は実装しておらず、将来課題です。実効期間は
+min(`history_max_days`, HA の recorder 保持期間) で、`history_max_days` を大きくしても
+長期統計に切り替わることはありません。両ツールの結果には出典として `source: "history_period"` が付きます。
 
 1. **カタログ（entity 単位）**: `entity_catalog.yaml` の各 entity に `history: {level: off|summary|full, attributes: [...]}` を書きます。
    「オートメーションから参照できる」と「履歴を見せてよい」は別の許可で、**未指定は off**（履歴は一切読めません）。
@@ -48,12 +53,24 @@ Varco 等の外部連携は使わず、HA 公式の history API を Supervisor �
 2. **アドオン設定（マスタースイッチ）**: `history_enabled`（既定 false。OFF の間は履歴ツール自体が一覧に出ません）、
    `history_max_days`（既定 7、遡れる上限）、`history_max_points`（既定 2000、1 entity あたりの返却点数上限）。
    環境変数 `HISTORY_ENABLED` / `HISTORY_MAX_DAYS` / `HISTORY_MAX_POINTS` でも指定できます。
+   **処理量の上限（v0.6.1）**: 返却サイズだけでなく処理量自体も縛ります。`history_max_entities`
+   （既定 10、1回の呼び出しで扱う entity 数の上限。超過は呼び出し全体のエラー）、
+   `history_max_fetch_points`（既定 20000、HA から取得して処理する点数の entity あたり上限。
+   超過分は処理せず `fetch_truncated: true` と取得／処理件数を結果に付けます）。
+   環境変数 `HISTORY_MAX_ENTITIES` / `HISTORY_MAX_FETCH_POINTS` でも指定できます。
 3. **リクエスト単位**: 期間・粒度は上限でクランプされ、`window_clamped` で知らせます。
    監査ログには entity_id・期間・粒度・件数だけを残し、**値は残しません**。
 
 - `summarize_entity_history(entity_ids, hours_back=72, bucket="1h", thresholds=None)`:
   生ログではなくサーバー側集計を返します。数値センサーは count / min / max / 平均 / 中央値 / 最初 / 最後と、
-  thresholds を渡した場合は「閾値未満だった秒数と区間」。バイナリ・カテゴリ状態は状態ごとの滞在時間と遷移回数
+  thresholds を渡した場合は「閾値未満だった秒数・区間・**時間割合 `below_fraction`**（数値として
+  カバーできた時間に対する比率、0〜1。区間リストは100件で打ち切り `intervals_truncated` で知らせます）」。
+  **統計の意味（v0.6.1 で明示）**: `mean` / `median` は**点ベース**です（記録された各変化点が等しい重み。
+  変化が多い時間帯の値が強く反映されます）。状態が続いた時間で重み付けした平均は
+  **`time_weighted_mean`** として別に返します（unavailable / unknown の区間は重みから除外）。
+  `bucket` を指定すると数値センサーにはバケット別の集計 `buckets`（バケットごとの点ベース mean /
+  time_weighted_mean / min / max）も付きます（バケット数は上限200、超過は entity 単位で
+  `bucket_limit_exceeded` エラー）。バイナリ・カテゴリ状態は状態ごとの滞在時間と遷移回数
   （バイナリは日ごとの初回 on・最終 off も）。データ品質として最長欠測ギャップ、unavailable の割合、
   **フリーズ検出**（同一値が「2バケット分」かつ「窓の50%」以上継続）、**単点スパイク検出**
   （前後が近いのに単独で大きく外れた点）も返します。対象外の entity は全体を失敗させず、
@@ -65,7 +82,7 @@ Varco 等の外部連携は使わず、HA 公式の history API を Supervisor �
 - **マスク**: `input_text` の値は履歴でも一切返しません。集計では遷移回数だけ、raw では全点を `"***"` にします
   （カタログ・ヘルパー一覧のマスク方針と同一）。
 - **実効上限**: 通常履歴は HA の recorder 保持期間（既定10日）で消えるため、`history_max_days` を
-  それより大きくしても、残っている範囲までしか返りません。
+  それより大きくしても、残っている範囲までしか返りません（長期統計への自動切替はありません）。
 
 ### スクリプト／ヘルパー拡張（段階導入）
 
@@ -167,7 +184,7 @@ entity の改名などで参照が古いままになっていないかの確認�
 │   ├── requirements.txt         # 依存はピン留め
 │   ├── entity_catalog.sample.yaml / policy.sample.yaml
 │   └── app/                     # config, auth, ha_client, catalog, policy, validation, deployer, proposals, scripts, helpers, history, ui, backup, audit, tools, main
-├── tests/                       # モック HA を使う単体テスト（186 件）
+├── tests/                       # モック HA を使う単体テスト（194 件）
 └── docs/                        # DESIGN.md / VERIFICATION.md / NOTES.md
 ```
 
@@ -335,7 +352,7 @@ ID はサーバーが `muse_<alias の slug>_<ランダム 6 桁>` で生成し�
 
 ```bash
 pip install -r requirements-dev.txt
-pytest -q          # 186 件。認証 / カタログ / 検証 / create-only / ロールバック / ツール公開面 / 承認フロー / 履歴集計
+pytest -q          # 194 件。認証 / カタログ / 検証 / create-only / ロールバック / ツール公開面 / 承認フロー / 履歴集計
 ```
 
 ## 関連ドキュメント

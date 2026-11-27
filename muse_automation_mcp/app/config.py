@@ -70,6 +70,10 @@ class Settings:
     history_enabled: bool = False
     history_max_days: int = 7
     history_max_points: int = 2000
+    # 処理量の上限（監査対応 v0.6.1）: 返却サイズだけでなく、1回の呼び出しで
+    # 扱う entity 数と、HA から取得して処理する点数自体にも上限を設ける。
+    history_max_entities: int = 10
+    history_max_fetch_points: int = 20000
     backup_generations: int = 20
     log_level: str = "info"
     entity_wait_seconds: float = 10.0
@@ -152,6 +156,8 @@ def load_settings(
         generations = int(pick("BACKUP_GENERATIONS", "backup_generations", 20))
         history_max_days = int(pick("HISTORY_MAX_DAYS", "history_max_days", 7))
         history_max_points = int(pick("HISTORY_MAX_POINTS", "history_max_points", 2000))
+        history_max_entities = int(pick("HISTORY_MAX_ENTITIES", "history_max_entities", 10))
+        history_max_fetch_points = int(pick("HISTORY_MAX_FETCH_POINTS", "history_max_fetch_points", 20000))
         port = int(env.get("PORT", 8099))
         ui_port = int(env.get("UI_PORT", 8100))
         ttl_hours = float(pick("PROPOSAL_TTL_HOURS", "proposal_ttl_hours", 24))
@@ -162,6 +168,8 @@ def load_settings(
         raise ConfigError("backup_generations は 1 以上にしてください")
     if history_max_days < 1 or history_max_points < 1:
         raise ConfigError("history_max_days / history_max_points は 1 以上にしてください")
+    if history_max_entities < 1 or history_max_fetch_points < 1:
+        raise ConfigError("history_max_entities / history_max_fetch_points は 1 以上にしてください")
 
     if ui_port == port:
         raise ConfigError("UI_PORT と PORT は別にしてください（承認 UI と MCP は別ポート）")
@@ -191,6 +199,8 @@ def load_settings(
         history_enabled=_as_bool(pick("HISTORY_ENABLED", "history_enabled", False)),
         history_max_days=history_max_days,
         history_max_points=history_max_points,
+        history_max_entities=history_max_entities,
+        history_max_fetch_points=history_max_fetch_points,
         backup_generations=generations,
         log_level=str(pick("LOG_LEVEL", "log_level", "info")).lower(),
         # 単体形態では承認 UI は localhost のみ + Basic 認証。アドオンでは Supervisor からのみ受ける
