@@ -359,6 +359,84 @@ async def test_chunk_boundary_point_not_duplicated(hist_svc, fake):
     assert times == sorted(times)  # 時系列順が保たれる
 
 
+async def test_identical_points_within_chunk_preserved(hist_svc, fake):
+    """同一チャンク内の同一 (時刻, state) 点は別イベントとして保持する（v0.6.3）。
+
+    重複排除はチャンクの継ぎ目だけが対象。属性更新などで同じ state が
+    同じ時刻に2回記録されても、片方を落としてはいけない。
+    """
+    svc, _ = hist_svc
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    t = (now - timedelta(hours=1)).isoformat()
+    fake.history_data["sensor.living_temp"] = [
+        {"state": "20", "last_changed": t},
+        {"state": "20", "last_changed": t},  # 同一時刻・同一 state の別イベント
+        {"state": "21", "last_changed": (now - timedelta(minutes=30)).isoformat()},
+    ]
+    r = await svc.history.get_history(
+        ["sensor.living_temp"], (now - timedelta(hours=2)).isoformat(), now.isoformat())
+    pts = by_id(r)["sensor.living_temp"]["points"]
+    assert [p["state"] for p in pts] == ["20", "20", "21"]  # 両方残る
+
+
+async def test_adaptive_chunk_shrink_after_dense_chunk(settings, ha, fake):
+    """密なチャンクの後はチャンク幅が半分になる（v0.6.3、記録された窓で検証）。"""
+    from urllib.parse import unquote
+    settings.catalog_path.write_text(CATALOG, encoding="utf-8")
+    svc, _ = _build(settings, ha, fake, history_max_fetch_points=400)
+    start = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=72)
+    end = start + timedelta(hours=72)
+    rows = [{"state": str(20 + i % 5),
+             "last_changed": (start + timedelta(seconds=576 * i)).isoformat()}
+            for i in range(150)]  # 最初の24時間に150点（上限400の1/4超）
+    rows += [{"state": "30", "last_changed": (start + timedelta(hours=30)).isoformat()},
+             {"state": "31", "last_changed": (start + timedelta(hours=50)).isoformat()},
+             {"state": "32", "last_changed": (start + timedelta(hours=70)).isoformat()}]
+    fake.history_data["sensor.living_temp"] = rows
+    fake.calls.clear()
+    r = await svc.history.get_history(
+        ["sensor.living_temp"], start.isoformat(), end.isoformat())
+    pts = by_id(r)["sensor.living_temp"]["points"]
+    assert len(pts) == 153  # 全点が返る（上限未満）
+    starts = [datetime.fromisoformat(unquote(c[1][len("history/period/"):]))
+              for c in fake.calls if c[1].startswith("history/period")]
+    assert len(starts) == 5  # 24h + 12h × 4
+    assert starts[1] - starts[0] == timedelta(hours=24)
+    assert starts[2] - starts[1] == timedelta(hours=12)  # 縮小が効いている
+    assert starts[3] - starts[2] == timedelta(hours=12)
+    assert starts[4] - starts[3] == timedelta(hours=12)
+
+
+async def test_hours_back_must_be_finite(hist_svc, fake):
+    """hours_back の NaN / ±inf / 非数値は invalid_window（クランプしない、v0.6.3）。"""
+    svc, _ = hist_svc
+    base = datetime.now(timezone.utc) - timedelta(hours=1, minutes=30)
+    seed(fake, "sensor.living_temp", base, 3600, [10, 20])
+    for bad in (float("nan"), float("inf"), float("-inf"), "72", True, None):
+        r = await svc.history.summarize(["sensor.living_temp"], hours_back=bad)
+        assert r["entities"] == []
+        assert r["errors"][0]["code"] == "invalid_window", bad
+    r = await svc.history.summarize(["sensor.living_temp"], hours_back=3)
+    assert "sensor.living_temp" in by_id(r)  # 有限な数値は通る
+    # get_history 側も不正な窓は invalid_window（ISO として解釈できない値）
+    now = datetime.now(timezone.utc)
+    r2 = await svc.history.get_history(
+        ["sensor.living_temp"], "not-a-time", now.isoformat())
+    assert r2["errors"][0]["code"] == "invalid_window"
+
+
+def test_finite_hours_helper():
+    from app.history import _finite_hours
+    assert _finite_hours(72) == 72.0
+    assert _finite_hours(1.5) == 1.5
+    assert _finite_hours(float("nan")) is None
+    assert _finite_hours(float("inf")) is None
+    assert _finite_hours(float("-inf")) is None
+    assert _finite_hours("72") is None
+    assert _finite_hours(True) is None
+    assert _finite_hours(None) is None
+
+
 async def test_thresholds_validation(hist_svc, fake):
     svc, _ = hist_svc
     base = datetime.now(timezone.utc) - timedelta(hours=1, minutes=30)

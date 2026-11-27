@@ -26,6 +26,13 @@ history_max_days を大きくしても長期統計（recorder statistics）に�
 防ぐため）。超過の見込み量は最大で「上限を超えたチャンク1回分」まで。
 history_max_fetch_points はチャンク分割取得の過程で効く処理上限であり、
 単一の HA 応答サイズそのものの保証ではない。
+v0.6.3（再々監査対応）: 密なチャンク（上限の 1/4 超の点を返したチャンク）が
+あれば残りの窓のチャンク幅を半分にする（最小1時間）。超過の見込み量は
+減るが、単一チャンクの応答サイズはそのチャンク幅内の HA 側の密度次第で
+あり、厳密な保証にはならない。重複排除はチャンクの継ぎ目だけに限定する
+（同一チャンク内の同一 (時刻, state) 点は、属性更新などの別イベントとして
+保持する）。hours_back は有限な実数でなければ invalid_window エラーにする
+（NaN / ±inf はクランプではなく拒否）。
 数値集計の mean / median は点ベース（記録された変化点が等しく重みを持つ）。
 継続時間で重み付けした平均は time_weighted_mean として別に返す。
 """
@@ -53,6 +60,7 @@ MAX_THRESHOLD_INTERVALS = 100
 MAX_BUCKETS = 200
 MAX_THRESHOLDS = 5
 FETCH_CHUNK = timedelta(hours=24)
+MIN_FETCH_CHUNK = timedelta(hours=1)
 
 
 class HistoryTooDenseError(Exception):
@@ -80,6 +88,18 @@ def _parse_ts(value: Any) -> datetime | None:
 
 def parse_iso(value: str) -> datetime | None:
     return _parse_ts(value)
+
+
+def _finite_hours(hours_back: Any) -> float | None:
+    """hours_back が実数（bool 除外）かつ有限なら float、そうでなければ None。
+
+    NaN は timedelta 計算で例外になり、+inf はクランプで黙って最大期間に
+    化けてしまうため、どちらも呼び出し側で invalid_window として拒否する。
+    """
+    if isinstance(hours_back, bool) or not isinstance(hours_back, (int, float)):
+        return None
+    value = float(hours_back)
+    return value if math.isfinite(value) else None
 
 
 def _iso(dt: datetime) -> str:
@@ -125,27 +145,36 @@ class HistoryService:
         （呼び出し側は entity 単位の history_too_dense エラーにする）。
         切り捨てた部分データで集計・返却はしない。
         チャンク境界は HA API が両端 inclusive のため、境界上の点が重複し得る。
-        (timestamp, state) が同一の点は継ぎ目での重複として取り除く。
+        重複排除は継ぎ目だけに限定する（v0.6.3）: 新しいチャンクの先頭点が
+        直前チャンクまでの最後の点と (timestamp, state) が同一なら、それは
+        境界点の二重取得として落とす。それ以外の同一 (timestamp, state) 点
+        （同一チャンク内の繰り返し属性更新など）は別イベントとして保持する。
+        適応的縮小（v0.6.3）: あるチャンクが上限の 1/4 超の点を返したら、
+        残りの窓のチャンク幅を半分にする（最小1時間）。超過の見込み量は
+        減るが、単一チャンクの応答サイズはそのチャンク幅内の HA 側密度次第
+        であり、厳密な保証にはならない。
         """
         domain = entry.entity_id.split(".", 1)[0]
         allowed_attrs: tuple[str, ...] = () if domain == "input_text" else entry.history_attributes
         cap = self._s.history_max_fetch_points
         points: list[dict[str, Any]] = []
-        seen_keys: set[tuple[datetime, str]] = set()
+        chunk_span = FETCH_CHUNK
         chunk_start = start
         while chunk_start < end:
-            chunk_end = min(chunk_start + FETCH_CHUNK, end)
+            chunk_end = min(chunk_start + chunk_span, end)
             raw = await self._ha.get_history(_iso(chunk_start), _iso(chunk_end),
                                              entry.entity_id,
                                              minimal=not allowed_attrs)
-            for p in self._normalize(raw, allowed_attrs):
-                key = (p["t"], p["state"])
-                if key in seen_keys:
-                    continue
-                seen_keys.add(key)
-                points.append(p)
+            new_points = self._normalize(raw, allowed_attrs)
+            if points:
+                last_key = (points[-1]["t"], points[-1]["state"])
+                while new_points and (new_points[0]["t"], new_points[0]["state"]) == last_key:
+                    new_points.pop(0)
+            points.extend(new_points)
             if len(points) > cap:
                 raise HistoryTooDenseError(cap, len(points))
+            if len(new_points) > cap / 4 and chunk_span > MIN_FETCH_CHUNK:
+                chunk_span = max(chunk_span / 2, MIN_FETCH_CHUNK)
             chunk_start = chunk_end
         points.sort(key=lambda p: p["t"])
         return points
@@ -189,9 +218,14 @@ class HistoryService:
         if not entity_ids or len(entity_ids) > self._s.history_max_entities:
             return {"entities": [], "errors": [{"code": "invalid_entities",
                                                 "message": f"entity_ids は 1〜{self._s.history_max_entities} 件です（history_max_entities）"}]}
+        hours_value = _finite_hours(hours_back)
+        if hours_value is None:
+            return {"entities": [], "errors": [{"code": "invalid_window",
+                                                "message": "hours_back は有限な数値です"
+                                                           "（NaN・無限大・数値でない値は受け付けません）"}]}
         max_hours = self._s.history_max_days * 24
-        clamped = bool(hours_back and hours_back > max_hours)
-        hours = min(max(hours_back or 0, 0), max_hours)
+        clamped = hours_value > max_hours
+        hours = min(max(hours_value, 0), max_hours)
         if hours <= 0:
             return {"entities": [], "errors": [{"code": "invalid_window",
                                                 "message": "hours_back は正の数です"}]}

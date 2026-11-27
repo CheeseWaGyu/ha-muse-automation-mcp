@@ -36,7 +36,7 @@ AI エージェント（Muse）は HA の長期アクセストークン（LLAT�
 書込系 3 ツールは `DEPLOY_ENABLED=true` のときだけ公開されます（**既定は無効**。無効時はツール一覧にも出ません）。
 汎用 HA API プロキシ・任意サービス呼び出し・ファイル読み書き・シェル実行のツールはありません。
 
-### 履歴（証拠レイヤー、v0.6.0 / 監査対応 v0.6.1 / 再監査対応 v0.6.2）
+### 履歴（証拠レイヤー、v0.6.0 / 監査対応 v0.6.1 / 再監査対応 v0.6.2 / 再々監査対応 v0.6.3）
 
 オートメーション設計の根拠として、**所有者が承認した entity の履歴だけ**を読むための読み取り専用ツールです。
 Varco 等の外部連携は使わず、HA 公式の history API を Supervisor 経由で読みます。承認は3層です。
@@ -67,6 +67,15 @@ min(`history_max_days`, HA の recorder 保持期間) で、`history_max_days` �
    超過の見込み量は最大で「上限を超えたチャンク1回分」までです。なお
    `history_max_fetch_points` はチャンク分割取得の過程で効く**処理上限**であり、
    単一の HA 応答（1チャンク分）のサイズそのものを保証するものではありません。
+   **適応的縮小と継ぎ目だけの重複排除（v0.6.3）**: あるチャンクが上限の 1/4 超の
+   点を返したら、残りの窓のチャンク幅を半分にします（最小1時間）。これで
+   超過の見込み量は減りますが、単一チャンクの応答サイズはそのチャンク幅内の
+   HA 側の密度次第であり、厳密な保証にはなりません。チャンク境界の重複排除は
+   継ぎ目だけに限定します（新しいチャンクの先頭点が直前チャンクまでの最後の
+   点と同一の場合のみ落とす）。同一チャンク内の同一（時刻, state）点は、
+   属性更新などの別イベントとして保持します。
+   また `hours_back` は有限な数値でなければならず、NaN・無限大・数値でない値は
+   `invalid_window` エラーになります（無限大をクランプで最大期間に化けさせない）。
 3. **リクエスト単位**: 期間・粒度は上限でクランプされ、`window_clamped` で知らせます。
    監査ログには entity_id・期間・粒度・件数だけを残し、**値は残しません**。
 
@@ -196,7 +205,7 @@ entity の改名などで参照が古いままになっていないかの確認�
 │   ├── requirements.txt         # 依存はピン留め
 │   ├── entity_catalog.sample.yaml / policy.sample.yaml
 │   └── app/                     # config, auth, ha_client, catalog, policy, validation, deployer, proposals, scripts, helpers, history, ui, backup, audit, tools, main
-├── tests/                       # モック HA を使う単体テスト（194 件）
+├── tests/                       # モック HA を使う単体テスト（204 件）
 └── docs/                        # DESIGN.md / VERIFICATION.md / NOTES.md
 ```
 
@@ -364,7 +373,7 @@ ID はサーバーが `muse_<alias の slug>_<ランダム 6 桁>` で生成し�
 
 ```bash
 pip install -r requirements-dev.txt
-pytest -q          # 200 件。認証 / カタログ / 検証 / create-only / ロールバック / ツール公開面 / 承認フロー / 履歴集計
+pytest -q          # 204 件。認証 / カタログ / 検証 / create-only / ロールバック / ツール公開面 / 承認フロー / 履歴集計
 ```
 
 ## 関連ドキュメント

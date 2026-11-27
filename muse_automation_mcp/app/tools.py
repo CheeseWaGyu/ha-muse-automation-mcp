@@ -256,13 +256,17 @@ def build_mcp(settings: Settings, svc: Services) -> FastMCP:
             状態ごとの滞在時間と遷移回数、加えて欠測・フリーズ・単点スパイク等の
             データ品質も返す。input_text の値は返さない（遷移回数のみ）。
             期間は history_max_days でクランプされる。
+            hours_back は有限な数値でなければならない（NaN・無限大・数値でない
+            値は invalid_window エラー。無限大はクランプではなく拒否される）。
             数値の mean / median は点ベース（記録された各変化点が等しい重み）で、
             状態の継続時間で重み付けした平均は time_weighted_mean として返す。
             bucket を指定するとバケット別の集計（buckets）も返す。
             thresholds は最大5件まで（有限な数値のみ）。
             取得は最大24時間のチャンクに分割して行い、累積点数が
             history_max_fetch_points を超えた entity は history_too_dense
-            エラーにして、部分データでの集計はしない。
+            エラーにして、部分データでの集計はしない。密なチャンクがあった
+            場合は残りのチャンク幅を半分にする（最小1時間）が、単一チャンクの
+            応答サイズはそのチャンク幅内の HA 側の密度次第である。
             データ源は HA の短期履歴（history/period）のみ。実効期間は
             min(history_max_days, HA の recorder 保持期間) で、history_max_days を
             大きくしても長期統計には切り替わらない（結果に source: history_period）。"""
@@ -284,7 +288,9 @@ def build_mcp(settings: Settings, svc: Services) -> FastMCP:
             1 entity あたり history_max_points 点で打ち切り、truncated で知らせる。
             取得は最大24時間のチャンクに分割して行い、累積点数が
             history_max_fetch_points を超えた entity は history_too_dense
-            エラーにして、部分データは返さない。
+            エラーにして、部分データは返さない。密なチャンクがあった場合は
+            残りのチャンク幅を半分にする（最小1時間）が、単一チャンクの
+            応答サイズはそのチャンク幅内の HA 側の密度次第である。
             データ源は HA の短期履歴（history/period）のみ。実効期間は
             min(history_max_days, HA の recorder 保持期間) で、history_max_days を
             大きくしても長期統計には切り替わらない（結果に source: history_period）。"""
