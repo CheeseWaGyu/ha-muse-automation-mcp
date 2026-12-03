@@ -51,6 +51,18 @@ class FakeHA:
                                              "sequence": [{"action": "persistent_notification.create",
                                                            "data": {"title": "x", "message": "y"}}]}}
         self.areas = {"sensor.living_temp": "リビング"}
+        # HA Registry 由来の所属情報（area / floor / labels）。正本は HA 本体のみ。
+        _none = {"area_id": None, "area_name": None, "floor_id": None,
+                 "floor_name": None, "label_ids": [], "label_names": []}
+        self.org = {
+            "light.living_ceiling": {**_none, "area_id": "living", "area_name": "リビング",
+                                     "floor_id": "first", "floor_name": "1階",
+                                     "label_ids": ["lighting_main"], "label_names": ["Main Lighting"]},
+            "sensor.living_temp": {**_none, "area_id": "living", "area_name": "リビング",
+                                   "floor_id": "first", "floor_name": "1階",
+                                   "label_ids": ["climate"], "label_names": ["Climate"]},
+        }
+        self._org_none = _none
         # 履歴データ: entity_id -> [{"state": ..., "last_changed": ISO, "attributes": {...}}]
         self.history_data: dict[str, list[dict]] = {}
         self.check_result = {"result": "valid", "errors": None}
@@ -72,6 +84,9 @@ class FakeHA:
         if path == "template" and m == "POST":
             tpl = json.loads(req.content)["template"]
             ids = re.findall(r'"([a-z0-9_]+\.[a-z0-9_]+)"', tpl)
+            if "label_ids" in tpl:  # v0.7.0: area / floor / labels の一括取得
+                return httpx.Response(200, text=json.dumps(
+                    {i: self.org.get(i, self._org_none) for i in ids}))
             return httpx.Response(200, text=json.dumps({i: self.areas.get(i) for i in ids}))
         if path == "config/core/check_config" and m == "POST":
             return httpx.Response(200, json=self.check_result)

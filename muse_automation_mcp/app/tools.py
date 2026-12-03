@@ -80,6 +80,10 @@ INSTRUCTIONS = (
     "参照できるのはカタログに載った entity_id のみで、area_id/device_id 指定は使えません。"
     "各 entity の `description`（カタログに自然言語で書かれた説明）があれば、"
     "friendly_name だけでなくその説明も読んで、目的に合う entity を選んでください。"
+    "各 entity には HA 本体由来の area / area_id / floor / labels も付きます。"
+    "部屋単位で対象を絞るときは list_catalog_areas で area_id を特定してから"
+    "get_entity_catalog の area_ids フィルタを使ってください（area の絞り込みは"
+    "担当範囲の切り分けであり、操作権限の判定ではありません）。"
     "スクリプトについては validate_script / preview_script / list_managed_scripts が使えます。"
     "スクリプト定義は alias / sequence / mode / fields / variables で、"
     "sequence 内の参照もカタログ掲載 entity のみです。entity_id は script.<id> で確定します。"
@@ -118,12 +122,35 @@ def build_mcp(settings: Settings, svc: Services) -> FastMCP:
         areas: list[str] | None = None,
         tags: list[str] | None = None,
         include_attributes: bool = True,
+        area_ids: list[str] | None = None,
+        labels: list[str] | None = None,
+        label_ids: list[str] | None = None,
+        group_by: str | None = None,
     ) -> dict[str, Any]:
         """許可リストに載っている entity だけを返す（フィルタは AND、各配列内は OR）。
-        各要素: entity_id, friendly_name, description, area, state, tags, history_level（off / summary / full。履歴ツールで読める範囲。未設定は off）（include_attributes=true なら device_class, unit_of_measurement も）。
+        各要素: entity_id, friendly_name, description, area, area_id, floor_id, floor_name,
+        labels（[{id, name}]）, state, tags, history_level（off / summary / full。履歴ツールで読める範囲。未設定は off）（include_attributes=true なら device_class, unit_of_measurement も）。
+        area / floor / labels はすべて Home Assistant 本体の Area / Label Registry 由来で、
+        カタログでは上書きできない。area が null の entity は HA で area 未設定。
+        areas は area 名、area_ids は安定 ID、labels は label 名、label_ids は label ID で絞る。
+        group_by="area" を指定すると area ごとにグループ化して返す（未割り当ては最後）。
+        area / label による絞り込みは担当範囲の切り分け用であり、操作権限ではない。
         description はカタログ YAML の `description:` の値で、その entity が具体的に何なのかを
         自然言語で説明したもの（未記入なら null）。entity を選ぶ判断材料として使うこと。"""
-        return await svc.catalog.get_catalog(domains, areas, tags, include_attributes)
+        return await svc.catalog.get_catalog(
+            domains, areas, tags, include_attributes,
+            area_ids=area_ids, labels=labels, label_ids=label_ids, group_by=group_by)
+
+    @mcp.tool()
+    async def list_catalog_areas() -> dict[str, Any]:
+        """カタログ掲載 entity がどの area（部屋）に何件あるかの一覧を返す（読み取り専用）。
+
+        各要素: area_id, area（名前）, floor_id, floor_name, count, domains（domain 別件数）,
+        entity_ids。HA で area 未設定の entity は unassigned に分けて返す。
+        部屋担当のエージェントが自分の担当範囲を発見するためのもので、
+        全カタログを読み込む前にこれで area_id を特定し、get_entity_catalog の
+        area_ids フィルタと組み合わせて使うこと。これは所属の集計であり権限ではない。"""
+        return await svc.catalog.list_areas()
 
     @mcp.tool()
     async def validate_automation(automation: dict[str, Any]) -> dict[str, Any]:

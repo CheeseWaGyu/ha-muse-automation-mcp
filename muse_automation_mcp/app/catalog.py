@@ -1,4 +1,12 @@
-"""カタログ許可リスト（YAML）と、HA の状態・area との照合。"""
+"""カタログ許可リスト（YAML）と、HA の状態・area / floor / label との照合。
+
+area / floor / label の正本は Home Assistant 本体（Area / Label Registry）であり、
+カタログ YAML では保持しない（旧 `area:` キーは廃止され、あっても無視する）。
+カタログが持つのは「どの entity を AI に見せてよいか」の許可リストと、
+description / tags / history のようなカタログ固有の付加情報だけである。
+area による絞り込みは発見・担当範囲の切り分けのためのものであり、
+操作権限の判定ではない（権限は Varco-JIT 側が担う）。
+"""
 from __future__ import annotations
 
 import json
@@ -43,13 +51,25 @@ def _parse_history(it: dict, i: int) -> tuple[str, tuple[str, ...]]:
 @dataclass(frozen=True)
 class AllowEntry:
     entity_id: str
-    area: str | None = None
     tags: tuple[str, ...] = ()
     # YAML コメントは読み手（Muse）に届かないため、「この entity が具体的に何か」を
     # 自然言語で渡す説明はコメントではなく値として持つ。get_catalog がそのまま返す。
     description: str | None = None
     history_level: str = "off"
     history_attributes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class EntityOrg:
+    """HA Registry 由来の所属情報（area / floor / labels）。すべて読み取り専用。"""
+    area_id: str | None = None
+    area_name: str | None = None
+    floor_id: str | None = None
+    floor_name: str | None = None
+    labels: tuple[tuple[str, str | None], ...] = ()  # (label_id, label_name)
+
+
+EMPTY_ORG = EntityOrg()
 
 
 def _parse(raw) -> dict[str, AllowEntry]:
@@ -67,7 +87,9 @@ def _parse(raw) -> dict[str, AllowEntry]:
         if not ENTITY_ID_RE.match(eid):
             log.warning("entities[%d] を無視: entity_id の形式が不正: %r", i, eid)
             continue
-        area = it.get("area")
+        if "area" in it:
+            # 廃止（v0.7.0）: area の正本は HA 本体。YAML の値は無視する。
+            log.info("entities[%d] の area キーは廃止のため無視します（HA の Area 設定が正本）: %s", i, eid)
         tags = it.get("tags") or []
         if not isinstance(tags, list):
             tags = [tags]
@@ -82,7 +104,7 @@ def _parse(raw) -> dict[str, AllowEntry]:
                 description = description[:MAX_DESCRIPTION_LEN]
             description = description or None
         level, hist_attrs = _parse_history(it, i)
-        out[eid] = AllowEntry(eid, str(area) if area else None, tuple(str(t) for t in tags),
+        out[eid] = AllowEntry(eid, tuple(str(t) for t in tags),
                               description, history_level=level, history_attributes=hist_attrs)
     return out
 
@@ -95,21 +117,74 @@ class CatalogService:
     def allowlist(self) -> dict[str, AllowEntry]:
         return self._file.get()
 
-    async def _lookup_areas(self, entity_ids: list[str]) -> dict[str, str | None]:
-        """REST の template API で area 名を引く（ID は検証済みの安全な文字だけ）。"""
+    async def _lookup_org(self, entity_ids: list[str]) -> dict[str, EntityOrg]:
+        """REST の template API で area / floor / labels を一括で引く。
+
+        ID は検証済みの安全な文字だけ。labels(e) は label_id のリストを返すため、
+        名前は label_ids と並行に label_names（同じ順序）として受け取り Python 側で組にする。
+        取得に失敗した場合は空（すべて未所属）として扱い、カタログ自体は返す。
+        """
         if not entity_ids:
             return {}
         ids_literal = ",".join(f'"{e}"' for e in entity_ids)
+        per_entity = (
+            '"{{ e }}": {'
+            '"area_id": {{ area_id(e) | tojson }}, '
+            '"area_name": {{ area_name(e) | tojson }}, '
+            '"floor_id": {{ floor_id(e) | tojson }}, '
+            '"floor_name": {{ floor_name(e) | tojson }}, '
+            '"label_ids": {{ labels(e) | tojson }}, '
+            '"label_names": {{ labels(e) | map(\'label_name\') | list | tojson }}'
+            '}'
+        )
         tpl = (
             "{" + "{% for e in [" + ids_literal + "] %}"
-            '"{{ e }}": {{ area_name(e) | tojson }}{% if not loop.last %},{% endif %}'
+            + per_entity +
+            "{% if not loop.last %},{% endif %}"
             "{% endfor %}" + "}"
         )
         try:
-            return json.loads(await self._ha.render_template(tpl))
+            raw = json.loads(await self._ha.render_template(tpl))
         except (HAError, ValueError) as e:
-            log.warning("area の取得に失敗（YAML の area のみ使用）: %s", e)
+            log.warning("area / label の取得に失敗（未所属として扱います）: %s", e)
             return {}
+        out: dict[str, EntityOrg] = {}
+        if not isinstance(raw, dict):
+            return {}
+        for eid, v in raw.items():
+            if not isinstance(v, dict):
+                continue
+            label_ids = v.get("label_ids") or []
+            label_names = v.get("label_names") or []
+            labels = tuple(
+                (str(lid), str(label_names[i]) if i < len(label_names) and label_names[i] else None)
+                for i, lid in enumerate(label_ids) if isinstance(lid, str)
+            )
+            out[eid] = EntityOrg(
+                area_id=v.get("area_id") or None,
+                area_name=v.get("area_name") or None,
+                floor_id=v.get("floor_id") or None,
+                floor_name=v.get("floor_name") or None,
+                labels=labels,
+            )
+        return out
+
+    async def _collect(self) -> list[dict]:
+        """許可リスト ∩ HA 実在の entity に所属情報を付けた内部表現の一覧。"""
+        allow = self.allowlist()
+        if not allow:
+            return []
+        states = {s["entity_id"]: s for s in await self._ha.get_states()}
+        present = [e for e in allow if e in states]  # 許可リスト ∩ HA 実在
+        orgs = await self._lookup_org(present)
+        items = []
+        for eid in present:
+            items.append({
+                "entry": allow[eid],
+                "state": states[eid],
+                "org": orgs.get(eid, EMPTY_ORG),
+            })
+        return items
 
     async def get_catalog(
         self,
@@ -117,28 +192,34 @@ class CatalogService:
         areas: list[str] | None = None,
         tags: list[str] | None = None,
         include_attributes: bool = True,
+        area_ids: list[str] | None = None,
+        labels: list[str] | None = None,
+        label_ids: list[str] | None = None,
+        group_by: str | None = None,
     ) -> dict:
-        allow = self.allowlist()
-        if not allow:
-            return {"count": 0, "entities": []}
-        states = {s["entity_id"]: s for s in await self._ha.get_states()}
-        present = [e for e in allow if e in states]  # 許可リスト ∩ HA 実在
-        reg_areas = await self._lookup_areas(present)
-
         dset = {d.lower() for d in domains} if domains else None
         aset = {a.lower() for a in areas} if areas else None
+        aidset = {a.lower() for a in area_ids} if area_ids else None
         tset = {t.lower() for t in tags} if tags else None
+        lset = {x.lower() for x in labels} if labels else None
+        lidset = {x.lower() for x in label_ids} if label_ids else None
 
         entities = []
-        for eid in present:
-            entry, st = allow[eid], states[eid]
+        for it in await self._collect():
+            entry, st, org = it["entry"], it["state"], it["org"]
+            eid = entry.entity_id
             attrs = st.get("attributes") or {}
-            area = entry.area or reg_areas.get(eid)  # YAML の手動指定を優先
             if dset and eid.split(".", 1)[0] not in dset:
                 continue
-            if aset and (area or "").lower() not in aset:
+            if aset and (org.area_name or "").lower() not in aset:
+                continue
+            if aidset and (org.area_id or "").lower() not in aidset:
                 continue
             if tset and not ({t.lower() for t in entry.tags} & tset):
+                continue
+            if lset and not ({(n or "").lower() for _, n in org.labels} & lset):
+                continue
+            if lidset and not ({lid.lower() for lid, _ in org.labels} & lidset):
                 continue
             state_value = st.get("state")
             if eid.split(".", 1)[0] == "input_text":
@@ -150,7 +231,11 @@ class CatalogService:
                 "entity_id": eid,
                 "friendly_name": attrs.get("friendly_name"),
                 "description": entry.description,
-                "area": area,
+                "area": org.area_name,
+                "area_id": org.area_id,
+                "floor_id": org.floor_id,
+                "floor_name": org.floor_name,
+                "labels": [{"id": lid, "name": name} for lid, name in org.labels],
                 "state": state_value,
                 "tags": list(entry.tags),
                 "history_level": entry.history_level,
@@ -159,4 +244,51 @@ class CatalogService:
                 item["device_class"] = attrs.get("device_class")
                 item["unit_of_measurement"] = attrs.get("unit_of_measurement")
             entities.append(item)
+
+        if group_by == "area":
+            groups: dict[str | None, dict] = {}
+            for e in entities:
+                g = groups.get(e["area_id"])
+                if g is None:
+                    g = groups[e["area_id"]] = {
+                        "area": e["area"], "area_id": e["area_id"],
+                        "floor_id": e["floor_id"], "floor_name": e["floor_name"],
+                        "count": 0, "entities": [],
+                    }
+                g["entities"].append(e)
+                g["count"] += 1
+            ordered = sorted(groups.values(),
+                               key=lambda g: (g["area_id"] is None, (g["area"] or "").lower()))
+            return {"count": len(entities), "group_by": "area", "groups": ordered}
+        if group_by not in (None, ""):
+            log.warning("group_by の不正な値を無視: %r", group_by)
         return {"count": len(entities), "entities": entities}
+
+    async def list_areas(self) -> dict:
+        """カタログ掲載 entity の area 一覧（部屋担当エージェントの担当範囲の発見用）。
+
+        返すのは所属の集計だけであり、操作権限の付与ではない。
+        未割り当て（HA で area 未設定）の entity は unassigned に分けて返す。
+        """
+        areas: dict[str, dict] = {}
+        unassigned = {"count": 0, "entity_ids": []}
+        for it in await self._collect():
+            entry, org = it["entry"], it["org"]
+            eid = entry.entity_id
+            if org.area_id is None:
+                unassigned["count"] += 1
+                unassigned["entity_ids"].append(eid)
+                continue
+            a = areas.get(org.area_id)
+            if a is None:
+                a = areas[org.area_id] = {
+                    "area_id": org.area_id, "area": org.area_name,
+                    "floor_id": org.floor_id, "floor_name": org.floor_name,
+                    "count": 0, "domains": {}, "entity_ids": [],
+                }
+            a["count"] += 1
+            dom = eid.split(".", 1)[0]
+            a["domains"][dom] = a["domains"].get(dom, 0) + 1
+            a["entity_ids"].append(eid)
+        ordered = sorted(areas.values(), key=lambda a: (a["area"] or "").lower())
+        return {"count": len(ordered), "areas": ordered, "unassigned": unassigned}

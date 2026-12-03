@@ -8,11 +8,12 @@ AI エージェント（Muse）は HA の長期アクセストークン（LLAT�
 - 公開: Tailscale Service（HTTPS）。HA の 8123 は公開しません
 - 実装: Python 3.12+ / 公式 `mcp` SDK（FastMCP, **1.x 系にピン留め**）/ httpx / pydantic / PyYAML
 
-## ツール（最大 19 個: オートメーション 7 + スクリプト 5 + ヘルパー 5 + 履歴 2）
+## ツール（最大 20 個: オートメーション 8 + スクリプト 5 + ヘルパー 5 + 履歴 2）
 
 | ツール | 種別 | 内容 |
 |---|---|---|
 | `get_entity_catalog` | 読取 | 許可リストの entity だけをフィルタして返す |
+| `list_catalog_areas` | 読取 | カタログ掲載 entity の area（部屋）別集計と未割り当て一覧（v0.7.0） |
 | `validate_automation` | 読取 | 検証のみ（書き込みなし） |
 | `preview_deployment` | 読取 | 検証 + 正規化済み定義・ID・予測 entity_id |
 | `list_managed_automations` | 読取 | ID が `muse_` で始まるものの一覧 |
@@ -35,6 +36,26 @@ AI エージェント（Muse）は HA の長期アクセストークン（LLAT�
 **承認・却下は MCP ツールにありません**（Muse からは実行できません）。
 書込系 3 ツールは `DEPLOY_ENABLED=true` のときだけ公開されます（**既定は無効**。無効時はツール一覧にも出ません）。
 汎用 HA API プロキシ・任意サービス呼び出し・ファイル読み書き・シェル実行のツールはありません。
+
+### Area / Floor / Label（v0.7.0）
+
+各 entity には、Home Assistant 本体の Area / Label Registry 由来の所属情報が付きます。
+**正本は HA 本体のみ**で、カタログ YAML では保持しません（旧 `area:` キーは廃止され、
+あっても無視されます）。部屋の割り当てや label の付け外しは HA の
+「設定 > エリア・ラベル・ゾーン」で行ってください。
+
+- `get_entity_catalog` の各要素に `area`（名前）/ `area_id` / `floor_id` / `floor_name` /
+  `labels`（`[{id, name}]`）が付きます。HA で未設定なら area は null、labels は空です
+- フィルタ追加: `area_ids`（安定 ID）/ `labels`（名前）/ `label_ids`（ID）。
+  既存の `areas`（名前）フィルタも引き続き使えます
+- `group_by="area"` で area ごとにグループ化して返します（未割り当ては最後）
+- 新ツール `list_catalog_areas`: area 別の件数・domain 内訳・entity_id 一覧と、
+  未割り当て（unassigned）を分けて返します。部屋担当エージェントが全カタログを
+  読み込む前に自分の担当範囲（area_id）を発見するためのものです
+
+area / label による絞り込みは**発見と担当範囲の切り分け**のためのものであり、
+操作権限の判定ではありません。どの entity を直接操作できるかの権限は、
+従来どおり Varco-JIT の grant が担います。
 
 ### 履歴（証拠レイヤー、v0.6.0 / 監査対応 v0.6.1 / 再監査対応 v0.6.2 / 再々監査対応 v0.6.3）
 

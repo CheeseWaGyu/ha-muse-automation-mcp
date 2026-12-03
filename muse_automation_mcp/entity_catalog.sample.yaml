@@ -8,7 +8,11 @@
 #   - ここに載っていないエンティティは、HA に実在してもカタログに出ず、
 #     オートメーションからの参照もすべて検証エラーになります（fail-closed）。
 #   - ファイルが無い／空／壊れている場合は「許可リスト空」として扱われます。
-#   - area / tags は任意。HA 側で area が取れない場合の手動付与・上書き用です。
+#   - tags は任意（カタログ固有の分類メモ）。
+#   - area / floor / labels はカタログには書きません。Home Assistant 本体の
+#     Area / Label Registry が正本で、get_entity_catalog が HA から取得して
+#     そのまま返します（旧 `area:` キーは廃止され、あっても無視されます）。
+#     部屋の割り当てや label の付け外しは HA の「設定 > エリア・ラベル・ゾーン」で行ってください。
 #   - description は任意ですが強く推奨します。その entity が「具体的に何なのか」を
 #     自然言語で書く欄で、get_entity_catalog が値として Muse に渡します。
 #     YAML コメント（# ...）は Muse には届かないので、伝えたい説明は
@@ -25,13 +29,11 @@ entities:
   # 照明 1 件
   - entity_id: light.dummy_living_room_ceiling
     description: リビングの天井照明。オン／オフと明るさ調整ができる。
-    area: リビング
     tags: [lighting, living]
 
   # 温度センサー 1 件（履歴の集計まで許可する例）
   - entity_id: sensor.dummy_living_room_temperature
     description: リビングの室温センサー。単位は℃で、人がいる高さに設置されている。
-    area: リビング
     tags: [climate]
     history:
       level: summary
@@ -40,5 +42,4 @@ entities:
   # 人の在不在センサー 1 件
   - entity_id: binary_sensor.dummy_living_room_presence
     description: リビングの在室センサー。on が在室、off が不在を表す。
-    area: リビング
     tags: [presence]

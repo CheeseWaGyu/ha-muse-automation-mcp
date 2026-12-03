@@ -15,12 +15,67 @@ async def test_only_allowlisted_and_existing(svc):
 async def test_fields_and_area(svc):
     r = await svc.catalog.get_catalog()
     by = {e["entity_id"]: e for e in r["entities"]}
-    assert by["light.living_ceiling"]["area"] == "リビング"       # YAML 指定
+    # area / floor / labels はすべて HA（template）由来。YAML の area は無視される
+    # （conftest の CATALOG_YAML では light.living_ceiling に area: リビング が
+    #   残っているが、HA 側の値と一致しているのは HA 由来のため）
+    assert by["light.living_ceiling"]["area"] == "リビング"
+    assert by["light.living_ceiling"]["area_id"] == "living"
+    assert by["light.living_ceiling"]["floor_id"] == "first"
+    assert by["light.living_ceiling"]["floor_name"] == "1階"
+    assert by["light.living_ceiling"]["labels"] == [{"id": "lighting_main", "name": "Main Lighting"}]
     assert by["sensor.living_temp"]["area"] == "リビング"          # HA（template）由来
+    assert by["sensor.living_temp"]["labels"] == [{"id": "climate", "name": "Climate"}]
     assert by["sensor.living_temp"]["device_class"] == "temperature"
     assert by["sensor.living_temp"]["unit_of_measurement"] == "°C"
     assert by["sensor.living_temp"]["state"] == "21.5"
     assert by["binary_sensor.living_presence"]["area"] is None
+    assert by["binary_sensor.living_presence"]["area_id"] is None
+    assert by["binary_sensor.living_presence"]["labels"] == []
+
+
+async def test_yaml_area_is_ignored(svc, settings):
+    """カタログ YAML の area: は廃止。HA の Area 設定だけが返る。"""
+    settings.catalog_path.write_text(
+        "entities:\n"
+        "  - entity_id: sensor.living_temp\n"
+        "    area: 存在しない部屋\n", encoding="utf-8")
+    r = await svc.catalog.get_catalog()
+    by = {e["entity_id"]: e for e in r["entities"]}
+    assert by["sensor.living_temp"]["area"] == "リビング"  # HA 由来
+    assert by["sensor.living_temp"]["area_id"] == "living"
+
+
+async def test_area_and_label_filters(svc):
+    r = await svc.catalog.get_catalog(area_ids=["living"])
+    assert {e["entity_id"] for e in r["entities"]} == {"light.living_ceiling", "sensor.living_temp"}
+    r = await svc.catalog.get_catalog(area_ids=["kitchen"])
+    assert r["entities"] == []
+    r = await svc.catalog.get_catalog(labels=["climate"])
+    assert [e["entity_id"] for e in r["entities"]] == ["sensor.living_temp"]
+    r = await svc.catalog.get_catalog(label_ids=["lighting_main"])
+    assert [e["entity_id"] for e in r["entities"]] == ["light.living_ceiling"]
+    r = await svc.catalog.get_catalog(area_ids=["living"], labels=["climate"])  # AND
+    assert [e["entity_id"] for e in r["entities"]] == ["sensor.living_temp"]
+
+
+async def test_group_by_area(svc):
+    r = await svc.catalog.get_catalog(group_by="area")
+    assert r["count"] == 3 and r["group_by"] == "area"
+    groups = r["groups"]
+    assert groups[0]["area_id"] == "living" and groups[0]["count"] == 2
+    assert groups[-1]["area_id"] is None and groups[-1]["count"] == 1  # 未割り当ては最後
+    assert groups[-1]["entities"][0]["entity_id"] == "binary_sensor.living_presence"
+
+
+async def test_list_areas(svc):
+    r = await svc.catalog.list_areas()
+    assert r["count"] == 1
+    (a,) = r["areas"]
+    assert a["area_id"] == "living" and a["area"] == "リビング"
+    assert a["floor_name"] == "1階" and a["count"] == 2
+    assert a["domains"] == {"light": 1, "sensor": 1}
+    assert set(a["entity_ids"]) == {"light.living_ceiling", "sensor.living_temp"}
+    assert r["unassigned"] == {"count": 1, "entity_ids": ["binary_sensor.living_presence"]}
 
 
 async def test_filters(svc):

@@ -133,7 +133,7 @@ async def test_preview_does_not_write(svc, fake):
 
 
 # ------------------------------------------------------------------ ツール公開面
-READ_TOOLS = {"get_entity_catalog", "validate_automation", "preview_deployment", "list_managed_automations",
+READ_TOOLS = {"get_entity_catalog", "list_catalog_areas", "validate_automation", "preview_deployment", "list_managed_automations",
               # v0.5.5: 定義読み戻しも読み取り専用として常時公開
               "get_automation_definition",
               # Phase S1: スクリプト読み取り・検証系はフラグ OFF でも常時公開
