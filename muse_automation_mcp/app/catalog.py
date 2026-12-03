@@ -110,95 +110,112 @@ def _parse(raw) -> dict[str, AllowEntry]:
     return out
 
 
-# 所属情報（area / floor / label）は滅多に変わらないため短時間キャッシュし、
-# Template API への要求は ORG_CHUNK 件ずつに分割する（大規模カタログでの
-# HA 負荷対策、外部監査 2026-12-03 の指摘への対応）。
+# 所属情報（area / floor / label）は滅多に変わらないため短時間キャッシュする。
 ORG_CACHE_TTL_SECONDS = 60.0
-ORG_CHUNK_SIZE = 100
+
+# 所属情報は entity ごとに引くのではなく、area / label の側から一括で引く
+# （v0.7.3）。旧方式（entity ごとに area_id(e) / labels(e) を呼ぶ）では実機で
+# 全件 null になる問題が確認されたため、areas() / area_entities() と
+# labels() / label_entities() による集合側の取得に切り替えた。
+# area_entities は「area に直接割り当てられた entity」と「その area の
+# device から継承した entity」の両方を含む（HA 公式ドキュメント）。
+AREAS_TEMPLATE = (
+    "{% set ns = namespace(m={}) %}"
+    "{% for aid in areas() %}"
+    "{% set an = area_name(aid) %}"
+    "{% set fid = floor_id(aid) %}"
+    "{% set fn = floor_name(aid) %}"
+    "{% for e in area_entities(aid) %}"
+    "{% set _ = ns.m.update({e: [aid, an, fid, fn]}) %}"
+    "{% endfor %}"
+    "{% endfor %}"
+    "{{ ns.m | tojson }}"
+)
+LABELS_TEMPLATE = (
+    "{% set ns = namespace(m={}) %}"
+    "{% for lid in labels() %}"
+    "{% set ln = label_name(lid) %}"
+    "{% for e in label_entities(lid) %}"
+    "{% set _ = ns.m.update({e: ns.m.get(e, []) + [[lid, ln]]}) %}"
+    "{% endfor %}"
+    "{% endfor %}"
+    "{{ ns.m | tojson }}"
+)
 
 
 class CatalogService:
     def __init__(self, path: Path, ha: HAClient):
         self._file = YamlFile(path, _parse, {})
         self._ha = ha
-        self._org_cache: tuple[float, tuple[str, ...], dict[str, EntityOrg]] | None = None
+        # area 側と label 側は独立にキャッシュする（片方の失敗が他方を巻き込まない）
+        self._area_map_cache: tuple[float, dict] | None = None
+        self._label_map_cache: tuple[float, dict] | None = None
 
     def allowlist(self) -> dict[str, AllowEntry]:
         return self._file.get()
 
-    async def _lookup_org(self, entity_ids: list[str]) -> dict[str, EntityOrg]:
-        """REST の template API で area / floor / labels を引く。
+    async def _fetch_map(self, template: str, kind: str) -> dict | None:
+        """集合側テンプレートを描画して dict で返す。失敗時は None（キャッシュしない）。"""
+        try:
+            raw = json.loads(await self._ha.render_template(template))
+        except (HAError, ValueError) as e:
+            log.warning("%s の取得に失敗: %s", kind, e)
+            return None
+        if not isinstance(raw, dict):
+            log.warning("%s の取得結果が dict ではありません: %r", kind, type(raw))
+            return None
+        return raw
 
-        ID は検証済みの安全な文字だけ。labels(e) は label_id のリストを返すため、
-        名前は label_ids と並行に label_names（同じ順序）として受け取り Python 側で組にする。
-        取得に失敗した場合は空（すべて未所属）として扱い、カタログ自体は返す。
-        要求は ORG_CHUNK_SIZE 件ずつに分割し、結果は ORG_CACHE_TTL_SECONDS 秒
-        キャッシュする（同一 entity 集合に対する再取得を避ける）。
-        ただしチャンクが1つでも失敗したら、不完全な結果を正常な結果として
-        キャッシュしない（外部監査 2026-12-03 第2報への対応）: キャッシュは
-        更新せず、従来の全体失敗時と同じく全件未所属（空）を返す。
+    async def _area_map(self) -> dict:
+        """entity_id -> [area_id, area_name, floor_id, floor_name]（HA 全体分）。"""
+        now = time.monotonic()
+        if self._area_map_cache is not None:
+            ts, cached = self._area_map_cache
+            if now - ts < ORG_CACHE_TTL_SECONDS:
+                return cached
+        raw = await self._fetch_map(AREAS_TEMPLATE, "area")
+        if raw is None:
+            return {}
+        self._area_map_cache = (now, raw)
+        return raw
+
+    async def _label_map(self) -> dict:
+        """entity_id -> [[label_id, label_name], ...]（HA 全体分）。"""
+        now = time.monotonic()
+        if self._label_map_cache is not None:
+            ts, cached = self._label_map_cache
+            if now - ts < ORG_CACHE_TTL_SECONDS:
+                return cached
+        raw = await self._fetch_map(LABELS_TEMPLATE, "label")
+        if raw is None:
+            return {}
+        self._label_map_cache = (now, raw)
+        return raw
+
+    async def _lookup_org(self, entity_ids: list[str]) -> dict[str, EntityOrg]:
+        """area 側・label 側の一括マップから、要求された entity 分の所属情報を組む。
+
+        どちらか一方の取得が失敗しても、もう一方は返す（失敗した側は未所属扱い、
+        キャッシュはされないので次回再取得される）。
         """
         if not entity_ids:
             return {}
-        key = tuple(entity_ids)
-        now = time.monotonic()
-        if self._org_cache is not None:
-            ts, cached_key, cached = self._org_cache
-            if cached_key == key and now - ts < ORG_CACHE_TTL_SECONDS:
-                return cached
+        area_map = await self._area_map()
+        label_map = await self._label_map()
         out: dict[str, EntityOrg] = {}
-        for start in range(0, len(entity_ids), ORG_CHUNK_SIZE):
-            chunk = entity_ids[start:start + ORG_CHUNK_SIZE]
-            part = await self._lookup_org_chunk(chunk)
-            if part is None:
-                log.warning("area / label の取得が一部失敗したため、結果をキャッシュせず全件未所属として扱います")
-                return {}
-            out.update(part)
-        self._org_cache = (now, key, out)
-        return out
-
-    async def _lookup_org_chunk(self, entity_ids: list[str]) -> dict[str, EntityOrg] | None:
-        """1チャンク分の所属情報を引く。失敗時は None（呼び出し元が判定する）。"""
-        ids_literal = ",".join(f'"{e}"' for e in entity_ids)
-        per_entity = (
-            '"{{ e }}": {'
-            '"area_id": {{ area_id(e) | tojson }}, '
-            '"area_name": {{ area_name(e) | tojson }}, '
-            '"floor_id": {{ floor_id(e) | tojson }}, '
-            '"floor_name": {{ floor_name(e) | tojson }}, '
-            '"label_ids": {{ labels(e) | tojson }}, '
-            '"label_names": {{ labels(e) | map(\'label_name\') | list | tojson }}'
-            '}'
-        )
-        tpl = (
-            "{" + "{% for e in [" + ids_literal + "] %}"
-            + per_entity +
-            "{% if not loop.last %},{% endif %}"
-            "{% endfor %}" + "}"
-        )
-        try:
-            raw = json.loads(await self._ha.render_template(tpl))
-        except (HAError, ValueError) as e:
-            log.warning("area / label の取得に失敗: %s", e)
-            return None
-        out: dict[str, EntityOrg] = {}
-        if not isinstance(raw, dict):
-            log.warning("area / label の取得結果が dict ではありません: %r", type(raw))
-            return None
-        for eid, v in raw.items():
-            if not isinstance(v, dict):
-                continue
-            label_ids = v.get("label_ids") or []
-            label_names = v.get("label_names") or []
+        for eid in entity_ids:
+            a = area_map.get(eid)
+            area_id = area_name = floor_id = floor_name = None
+            if isinstance(a, (list, tuple)) and len(a) >= 4:
+                area_id, area_name, floor_id, floor_name = a[0], a[1], a[2], a[3]
             labels = tuple(
-                (str(lid), str(label_names[i]) if i < len(label_names) and label_names[i] else None)
-                for i, lid in enumerate(label_ids) if isinstance(lid, str)
+                (str(pair[0]), str(pair[1]) if len(pair) > 1 and pair[1] else None)
+                for pair in (label_map.get(eid) or [])
+                if isinstance(pair, (list, tuple)) and pair
             )
             out[eid] = EntityOrg(
-                area_id=v.get("area_id") or None,
-                area_name=v.get("area_name") or None,
-                floor_id=v.get("floor_id") or None,
-                floor_name=v.get("floor_name") or None,
+                area_id=area_id or None, area_name=area_name or None,
+                floor_id=floor_id or None, floor_name=floor_name or None,
                 labels=labels,
             )
         return out

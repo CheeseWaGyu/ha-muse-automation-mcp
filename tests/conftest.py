@@ -87,7 +87,15 @@ class FakeHA:
             if self.org_fail_marker and self.org_fail_marker in tpl:
                 return httpx.Response(500, json={"message": "template failed (fake)"})
             ids = re.findall(r'"([a-z0-9_]+\.[a-z0-9_]+)"', tpl)
-            if "label_ids" in tpl:  # v0.7.0: area / floor / labels の一括取得
+            if "area_entities" in tpl:  # v0.7.3: area 側からの一括取得
+                return httpx.Response(200, text=json.dumps(
+                    {eid: [o["area_id"], o["area_name"], o["floor_id"], o["floor_name"]]
+                     for eid, o in self.org.items() if o["area_id"]}))
+            if "label_entities" in tpl:  # v0.7.3: label 側からの一括取得
+                return httpx.Response(200, text=json.dumps(
+                    {eid: [[lid, lname] for lid, lname in zip(o["label_ids"], o["label_names"])]
+                     for eid, o in self.org.items() if o["label_ids"]}))
+            if "label_ids" in tpl:  # v0.7.0 の旧方式（互換のため残置）
                 return httpx.Response(200, text=json.dumps(
                     {i: self.org.get(i, self._org_none) for i in ids}))
             return httpx.Response(200, text=json.dumps({i: self.areas.get(i) for i in ids}))

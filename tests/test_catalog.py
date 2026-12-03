@@ -58,40 +58,36 @@ async def test_area_and_label_filters(svc):
     assert [e["entity_id"] for e in r["entities"]] == ["sensor.living_temp"]
 
 
-async def test_org_lookup_is_cached_and_chunked(svc, fake):
-    """監査対応 (v0.7.1): 所属情報は TTL キャッシュされ、Template 要求は分割される。"""
+async def test_org_lookup_is_bulk_and_cached(svc, fake):
+    """v0.7.3: 所属情報は area / label の集合側から一括取得し、TTL キャッシュする。"""
     def template_calls():
         return [c for c in fake.calls if c[1] == "template"]
 
     fake.calls.clear()
     await svc.catalog.get_catalog()
     await svc.catalog.get_catalog()
-    assert len(template_calls()) == 1  # 2回目はキャッシュ（states は毎回取得する）
-
-    fake.calls.clear()
-    svc.catalog._org_cache = None
-    ids = [f"sensor.e{i}" for i in range(250)]
-    await svc.catalog._lookup_org(ids)
-    assert len(template_calls()) == 3  # 100 件ずつ 3 分割
+    assert len(template_calls()) == 2  # area 側 + label 側の2回だけ。2回目は両方キャッシュ
 
 
 async def test_org_partial_failure_is_not_cached(svc, fake):
-    """監査対応 (v0.7.2): 一部チャンクが失敗したら不完全な結果をキャッシュしない。
+    """監査対応 (v0.7.2) + v0.7.3: 片側の取得が失敗しても、もう片側は返る。
 
-    全件未所属（空）を返し、キャッシュは更新されない。失敗が解消されれば
-    次回は正常に取得・キャッシュされる。
+    失敗した側は未所属扱いになり、キャッシュされない（次回再取得される）。
+    成功した側は通常どおりキャッシュされる。
     """
-    ids = ["sensor.living_temp"] + [f"sensor.e{i}" for i in range(150)]
-    fake.org_fail_marker = "sensor.e120"  # 2番目のチャンクだけ失敗させる
-    svc.catalog._org_cache = None
-    r = await svc.catalog._lookup_org(ids)
-    assert r == {}  # 成功した1チャンク目の living_temp も返らない（全体失敗扱い）
-    assert svc.catalog._org_cache is None  # 不完全な結果はキャッシュされない
+    fake.org_fail_marker = "label_entities"  # label 側だけ失敗させる
+    svc.catalog._area_map_cache = None
+    svc.catalog._label_map_cache = None
+    r = await svc.catalog._lookup_org(["sensor.living_temp"])
+    assert r["sensor.living_temp"].area_id == "living"   # area 側は返る
+    assert r["sensor.living_temp"].labels == ()          # label 側は未所属扱い
+    assert svc.catalog._label_map_cache is None          # 失敗した側はキャッシュされない
+    assert svc.catalog._area_map_cache is not None       # 成功した側はキャッシュされる
 
     fake.org_fail_marker = None
-    r = await svc.catalog._lookup_org(ids)
-    assert r["sensor.living_temp"].area_id == "living"
-    assert svc.catalog._org_cache is not None  # 全チャンク成功時のみキャッシュ
+    r = await svc.catalog._lookup_org(["sensor.living_temp"])
+    assert r["sensor.living_temp"].labels == (("climate", "Climate"),)  # 再取得で復旧
+    assert svc.catalog._label_map_cache is not None
 
 
 async def test_group_by_area(svc):
