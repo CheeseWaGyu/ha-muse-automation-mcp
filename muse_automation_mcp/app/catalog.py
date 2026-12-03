@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -109,23 +110,47 @@ def _parse(raw) -> dict[str, AllowEntry]:
     return out
 
 
+# 所属情報（area / floor / label）は滅多に変わらないため短時間キャッシュし、
+# Template API への要求は ORG_CHUNK 件ずつに分割する（大規模カタログでの
+# HA 負荷対策、外部監査 2026-12-03 の指摘への対応）。
+ORG_CACHE_TTL_SECONDS = 60.0
+ORG_CHUNK_SIZE = 100
+
+
 class CatalogService:
     def __init__(self, path: Path, ha: HAClient):
         self._file = YamlFile(path, _parse, {})
         self._ha = ha
+        self._org_cache: tuple[float, tuple[str, ...], dict[str, EntityOrg]] | None = None
 
     def allowlist(self) -> dict[str, AllowEntry]:
         return self._file.get()
 
     async def _lookup_org(self, entity_ids: list[str]) -> dict[str, EntityOrg]:
-        """REST の template API で area / floor / labels を一括で引く。
+        """REST の template API で area / floor / labels を引く。
 
         ID は検証済みの安全な文字だけ。labels(e) は label_id のリストを返すため、
         名前は label_ids と並行に label_names（同じ順序）として受け取り Python 側で組にする。
         取得に失敗した場合は空（すべて未所属）として扱い、カタログ自体は返す。
+        要求は ORG_CHUNK_SIZE 件ずつに分割し、結果は ORG_CACHE_TTL_SECONDS 秒
+        キャッシュする（同一 entity 集合に対する再取得を避ける）。
         """
         if not entity_ids:
             return {}
+        key = tuple(entity_ids)
+        now = time.monotonic()
+        if self._org_cache is not None:
+            ts, cached_key, cached = self._org_cache
+            if cached_key == key and now - ts < ORG_CACHE_TTL_SECONDS:
+                return cached
+        out: dict[str, EntityOrg] = {}
+        for start in range(0, len(entity_ids), ORG_CHUNK_SIZE):
+            chunk = entity_ids[start:start + ORG_CHUNK_SIZE]
+            out.update(await self._lookup_org_chunk(chunk))
+        self._org_cache = (now, key, out)
+        return out
+
+    async def _lookup_org_chunk(self, entity_ids: list[str]) -> dict[str, EntityOrg]:
         ids_literal = ",".join(f'"{e}"' for e in entity_ids)
         per_entity = (
             '"{{ e }}": {'

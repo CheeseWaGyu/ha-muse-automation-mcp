@@ -58,6 +58,23 @@ async def test_area_and_label_filters(svc):
     assert [e["entity_id"] for e in r["entities"]] == ["sensor.living_temp"]
 
 
+async def test_org_lookup_is_cached_and_chunked(svc, fake):
+    """監査対応 (v0.7.1): 所属情報は TTL キャッシュされ、Template 要求は分割される。"""
+    def template_calls():
+        return [c for c in fake.calls if c[1] == "template"]
+
+    fake.calls.clear()
+    await svc.catalog.get_catalog()
+    await svc.catalog.get_catalog()
+    assert len(template_calls()) == 1  # 2回目はキャッシュ（states は毎回取得する）
+
+    fake.calls.clear()
+    svc.catalog._org_cache = None
+    ids = [f"sensor.e{i}" for i in range(250)]
+    await svc.catalog._lookup_org(ids)
+    assert len(template_calls()) == 3  # 100 件ずつ 3 分割
+
+
 async def test_group_by_area(svc):
     r = await svc.catalog.get_catalog(group_by="area")
     assert r["count"] == 3 and r["group_by"] == "area"
