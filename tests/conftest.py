@@ -63,6 +63,7 @@ class FakeHA:
                                    "label_ids": ["climate"], "label_names": ["Climate"]},
         }
         self._org_none = _none
+        self.org_fail_marker = None  # 設定すると、その文字列を含む template 要求を 500 にする
         # 履歴データ: entity_id -> [{"state": ..., "last_changed": ISO, "attributes": {...}}]
         self.history_data: dict[str, list[dict]] = {}
         self.check_result = {"result": "valid", "errors": None}
@@ -83,6 +84,8 @@ class FakeHA:
             return httpx.Response(200, json=[{"entity_id": k, **v} for k, v in self.states.items()])
         if path == "template" and m == "POST":
             tpl = json.loads(req.content)["template"]
+            if self.org_fail_marker and self.org_fail_marker in tpl:
+                return httpx.Response(500, json={"message": "template failed (fake)"})
             ids = re.findall(r'"([a-z0-9_]+\.[a-z0-9_]+)"', tpl)
             if "label_ids" in tpl:  # v0.7.0: area / floor / labels の一括取得
                 return httpx.Response(200, text=json.dumps(

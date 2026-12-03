@@ -134,6 +134,9 @@ class CatalogService:
         取得に失敗した場合は空（すべて未所属）として扱い、カタログ自体は返す。
         要求は ORG_CHUNK_SIZE 件ずつに分割し、結果は ORG_CACHE_TTL_SECONDS 秒
         キャッシュする（同一 entity 集合に対する再取得を避ける）。
+        ただしチャンクが1つでも失敗したら、不完全な結果を正常な結果として
+        キャッシュしない（外部監査 2026-12-03 第2報への対応）: キャッシュは
+        更新せず、従来の全体失敗時と同じく全件未所属（空）を返す。
         """
         if not entity_ids:
             return {}
@@ -146,11 +149,16 @@ class CatalogService:
         out: dict[str, EntityOrg] = {}
         for start in range(0, len(entity_ids), ORG_CHUNK_SIZE):
             chunk = entity_ids[start:start + ORG_CHUNK_SIZE]
-            out.update(await self._lookup_org_chunk(chunk))
+            part = await self._lookup_org_chunk(chunk)
+            if part is None:
+                log.warning("area / label の取得が一部失敗したため、結果をキャッシュせず全件未所属として扱います")
+                return {}
+            out.update(part)
         self._org_cache = (now, key, out)
         return out
 
-    async def _lookup_org_chunk(self, entity_ids: list[str]) -> dict[str, EntityOrg]:
+    async def _lookup_org_chunk(self, entity_ids: list[str]) -> dict[str, EntityOrg] | None:
+        """1チャンク分の所属情報を引く。失敗時は None（呼び出し元が判定する）。"""
         ids_literal = ",".join(f'"{e}"' for e in entity_ids)
         per_entity = (
             '"{{ e }}": {'
@@ -171,11 +179,12 @@ class CatalogService:
         try:
             raw = json.loads(await self._ha.render_template(tpl))
         except (HAError, ValueError) as e:
-            log.warning("area / label の取得に失敗（未所属として扱います）: %s", e)
-            return {}
+            log.warning("area / label の取得に失敗: %s", e)
+            return None
         out: dict[str, EntityOrg] = {}
         if not isinstance(raw, dict):
-            return {}
+            log.warning("area / label の取得結果が dict ではありません: %r", type(raw))
+            return None
         for eid, v in raw.items():
             if not isinstance(v, dict):
                 continue

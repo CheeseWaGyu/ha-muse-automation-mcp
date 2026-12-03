@@ -75,6 +75,25 @@ async def test_org_lookup_is_cached_and_chunked(svc, fake):
     assert len(template_calls()) == 3  # 100 件ずつ 3 分割
 
 
+async def test_org_partial_failure_is_not_cached(svc, fake):
+    """監査対応 (v0.7.2): 一部チャンクが失敗したら不完全な結果をキャッシュしない。
+
+    全件未所属（空）を返し、キャッシュは更新されない。失敗が解消されれば
+    次回は正常に取得・キャッシュされる。
+    """
+    ids = ["sensor.living_temp"] + [f"sensor.e{i}" for i in range(150)]
+    fake.org_fail_marker = "sensor.e120"  # 2番目のチャンクだけ失敗させる
+    svc.catalog._org_cache = None
+    r = await svc.catalog._lookup_org(ids)
+    assert r == {}  # 成功した1チャンク目の living_temp も返らない（全体失敗扱い）
+    assert svc.catalog._org_cache is None  # 不完全な結果はキャッシュされない
+
+    fake.org_fail_marker = None
+    r = await svc.catalog._lookup_org(ids)
+    assert r["sensor.living_temp"].area_id == "living"
+    assert svc.catalog._org_cache is not None  # 全チャンク成功時のみキャッシュ
+
+
 async def test_group_by_area(svc):
     r = await svc.catalog.get_catalog(group_by="area")
     assert r["count"] == 3 and r["group_by"] == "area"
