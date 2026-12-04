@@ -119,27 +119,34 @@ ORG_CACHE_TTL_SECONDS = 60.0
 # labels() / label_entities() による集合側の取得に切り替えた。
 # area_entities は「area に直接割り当てられた entity」と「その area の
 # device から継承した entity」の両方を含む（HA 公式ドキュメント）。
+# テンプレート内では dict のインプレース更新（dict.update）を使わないこと。
+# HA の Jinja は ImmutableSandboxedEnvironment で、既知のミュータブルオブジェクトの
+# 変更は SecurityError になる（実機で v0.7.3 の一括取得が全件失敗した原因）。
+# namespace 変数への「新しいリストの再束縛」（ns.rows = ns.rows + [...]）は
+# 変更ではなく再代入なので許可される、HA テンプレートの標準パターンを使う。
+# 返却形式は JSON の行リスト: area 側は [entity_id, area_id, area_name, floor_id, floor_name]、
+# label 側は [entity_id, label_id, label_name]。
 AREAS_TEMPLATE = (
-    "{% set ns = namespace(m={}) %}"
+    "{% set ns = namespace(rows=[]) %}"
     "{% for aid in areas() %}"
     "{% set an = area_name(aid) %}"
     "{% set fid = floor_id(aid) %}"
     "{% set fn = floor_name(aid) %}"
     "{% for e in area_entities(aid) %}"
-    "{% set _ = ns.m.update({e: [aid, an, fid, fn]}) %}"
+    "{% set ns.rows = ns.rows + [[e, aid, an, fid, fn]] %}"
     "{% endfor %}"
     "{% endfor %}"
-    "{{ ns.m | tojson }}"
+    "{{ ns.rows | tojson }}"
 )
 LABELS_TEMPLATE = (
-    "{% set ns = namespace(m={}) %}"
+    "{% set ns = namespace(rows=[]) %}"
     "{% for lid in labels() %}"
     "{% set ln = label_name(lid) %}"
     "{% for e in label_entities(lid) %}"
-    "{% set _ = ns.m.update({e: ns.m.get(e, []) + [[lid, ln]]}) %}"
+    "{% set ns.rows = ns.rows + [[e, lid, ln]] %}"
     "{% endfor %}"
     "{% endfor %}"
-    "{{ ns.m | tojson }}"
+    "{{ ns.rows | tojson }}"
 )
 
 
@@ -154,15 +161,15 @@ class CatalogService:
     def allowlist(self) -> dict[str, AllowEntry]:
         return self._file.get()
 
-    async def _fetch_map(self, template: str, kind: str) -> dict | None:
-        """集合側テンプレートを描画して dict で返す。失敗時は None（キャッシュしない）。"""
+    async def _fetch_rows(self, template: str, kind: str) -> list | None:
+        """集合側テンプレートを描画して行リストで返す。失敗時は None（キャッシュしない）。"""
         try:
             raw = json.loads(await self._ha.render_template(template))
         except (HAError, ValueError) as e:
             log.warning("%s の取得に失敗: %s", kind, e)
             return None
-        if not isinstance(raw, dict):
-            log.warning("%s の取得結果が dict ではありません: %r", kind, type(raw))
+        if not isinstance(raw, list):
+            log.warning("%s の取得結果が list ではありません: %r", kind, type(raw))
             return None
         return raw
 
@@ -173,11 +180,15 @@ class CatalogService:
             ts, cached = self._area_map_cache
             if now - ts < ORG_CACHE_TTL_SECONDS:
                 return cached
-        raw = await self._fetch_map(AREAS_TEMPLATE, "area")
-        if raw is None:
+        rows = await self._fetch_rows(AREAS_TEMPLATE, "area")
+        if rows is None:
             return {}
-        self._area_map_cache = (now, raw)
-        return raw
+        out = {}
+        for row in rows:
+            if isinstance(row, (list, tuple)) and len(row) >= 5 and isinstance(row[0], str):
+                out[row[0]] = [row[1], row[2], row[3], row[4]]
+        self._area_map_cache = (now, out)
+        return out
 
     async def _label_map(self) -> dict:
         """entity_id -> [[label_id, label_name], ...]（HA 全体分）。"""
@@ -186,11 +197,15 @@ class CatalogService:
             ts, cached = self._label_map_cache
             if now - ts < ORG_CACHE_TTL_SECONDS:
                 return cached
-        raw = await self._fetch_map(LABELS_TEMPLATE, "label")
-        if raw is None:
+        rows = await self._fetch_rows(LABELS_TEMPLATE, "label")
+        if rows is None:
             return {}
-        self._label_map_cache = (now, raw)
-        return raw
+        out: dict[str, list] = {}
+        for row in rows:
+            if isinstance(row, (list, tuple)) and len(row) >= 3 and isinstance(row[0], str):
+                out.setdefault(row[0], []).append([row[1], row[2]])
+        self._label_map_cache = (now, out)
+        return out
 
     async def _lookup_org(self, entity_ids: list[str]) -> dict[str, EntityOrg]:
         """area 側・label 側の一括マップから、要求された entity 分の所属情報を組む。

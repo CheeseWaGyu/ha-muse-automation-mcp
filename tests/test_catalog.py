@@ -58,6 +58,15 @@ async def test_area_and_label_filters(svc):
     assert [e["entity_id"] for e in r["entities"]] == ["sensor.living_temp"]
 
 
+def test_org_templates_avoid_inplace_mutation():
+    """HA の ImmutableSandboxedEnvironment では dict.update 等のインプレース変更が
+    SecurityError になる（v0.7.3 の実機全件失敗の原因）。テンプレートに含めない。"""
+    from app.catalog import AREAS_TEMPLATE, LABELS_TEMPLATE
+    for tpl in (AREAS_TEMPLATE, LABELS_TEMPLATE):
+        assert ".update(" not in tpl and ".append(" not in tpl and ".extend(" not in tpl
+        assert "ns.rows = ns.rows +" in tpl  # 再束縛パターンであること
+
+
 async def test_org_lookup_is_bulk_and_cached(svc, fake):
     """v0.7.3: 所属情報は area / label の集合側から一括取得し、TTL キャッシュする。"""
     def template_calls():
