@@ -129,7 +129,9 @@ def build_mcp(settings: Settings, svc: Services) -> FastMCP:
     ) -> dict[str, Any]:
         """許可リストに載っている entity だけを返す（フィルタは AND、各配列内は OR）。
         各要素: entity_id, friendly_name, description, area, area_id, floor_id, floor_name,
-        labels（[{id, name}]）, state, tags, history_level（off / summary / full。履歴ツールで読める範囲。未設定は off）（include_attributes=true なら device_class, unit_of_measurement も）。
+        labels（[{id, name}]）, tags, history_level（off / summary / full。履歴ツールで読める範囲。未設定は off）（include_attributes=true なら device_class, unit_of_measurement も）。
+        現在値（state）は返さない。カタログは entity の存在と付加情報を教えるためのもので、
+        値の読み取りは Varco-JIT の Grant 経由で行うこと（カタログ登録は読み取り許可ではない）。
         area / floor / labels はすべて Home Assistant 本体の Area / Label Registry 由来で、
         カタログでは上書きできない。area が null の entity は HA で area 未設定。
         areas は area 名、area_ids は安定 ID、labels は label 名、label_ids は label ID で絞る。

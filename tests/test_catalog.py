@@ -27,7 +27,9 @@ async def test_fields_and_area(svc):
     assert by["sensor.living_temp"]["labels"] == [{"id": "climate", "name": "Climate"}]
     assert by["sensor.living_temp"]["device_class"] == "temperature"
     assert by["sensor.living_temp"]["unit_of_measurement"] == "°C"
-    assert by["sensor.living_temp"]["state"] == "21.5"
+    # 現在値（state）は返さない（v0.7.5）。値の読み取りは Varco-JIT の Grant の役割で、
+    # カタログ登録だけでは読めないこと。リストに載ること自体が実在確認になる
+    assert all("state" not in e for e in r["entities"])
     assert by["binary_sensor.living_presence"]["area"] is None
     assert by["binary_sensor.living_presence"]["area_id"] is None
     assert by["binary_sensor.living_presence"]["labels"] == []
@@ -156,14 +158,24 @@ async def test_missing_or_broken_file_is_empty(svc, settings):
     assert (await svc.catalog.get_catalog())["entities"] == []
 
 
-async def test_input_text_state_masked_in_catalog(svc, settings, fake):
-    """H2 再監査 P1: カタログに登録された input_text でも値は返らない。"""
+async def test_no_state_value_in_catalog(svc, settings, fake):
+    """v0.7.5: カタログは現在値を一切返さない（全ドメイン共通）。
+
+    旧仕様では input_text だけ "***" マスクで、他ドメインは平文だったため、
+    カタログ登録だけで Varco-JIT Grant を迂回して値が読めた。秘密値を持つ
+    input_text と通常センサーの両方で、値も state キー自体も出ないことを確認する。
+    """
     import json as _json
     fake.states["input_text.muse_note"] = {
         "state": "catalog-secret", "attributes": {"friendly_name": "Note"}}
     settings.catalog_path.write_text(
-        "entities:\n  - entity_id: input_text.muse_note\n", encoding="utf-8")
+        "entities:\n"
+        "  - entity_id: input_text.muse_note\n"
+        "  - entity_id: sensor.living_temp\n", encoding="utf-8")
     r = await svc.catalog.get_catalog()
-    assert "catalog-secret" not in _json.dumps(r, ensure_ascii=False)
-    by = {e["entity_id"]: e for e in r["entities"]}
-    assert by["input_text.muse_note"]["state"] == "***"
+    dumped = _json.dumps(r, ensure_ascii=False)
+    assert "catalog-secret" not in dumped
+    assert "21.5" not in dumped  # sensor.living_temp の現在値も出ない
+    assert all("state" not in e for e in r["entities"])
+    assert {e["entity_id"] for e in r["entities"]} == {
+        "input_text.muse_note", "sensor.living_temp"}  # 実在確認としては返る

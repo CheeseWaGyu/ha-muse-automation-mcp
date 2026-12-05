@@ -6,6 +6,14 @@ area / floor / label の正本は Home Assistant 本体（Area / Label Registry�
 description / tags / history のようなカタログ固有の付加情報だけである。
 area による絞り込みは発見・担当範囲の切り分けのためのものであり、
 操作権限の判定ではない（権限は Varco-JIT 側が担う）。
+
+現在値（state）は返さない（v0.7.5 で除去）。カタログの役割は entity の
+存在と付加情報を教えることまでで、値の読み取りは Varco-JIT の Grant が担う。
+カタログ登録だけで値が読めてしまうと、Grant の用途別分離・取消が迂回される
+（2026-12-05、ネットワーク監視用 entity で実際に発生し、オーナーが指摘）。
+サーバー内部では実在確認と friendly_name / device_class 等の属性取得に
+states を使うが、state の値そのものは応答に含めない。input_text のマスクも
+この方針に吸収された（値自体を返さないため、全ドメインで不要になった）。
 """
 from __future__ import annotations
 
@@ -287,12 +295,9 @@ class CatalogService:
                 continue
             if lidset and not ({lid.lower() for lid, _ in org.labels} & lidset):
                 continue
-            state_value = st.get("state")
-            if eid.split(".", 1)[0] == "input_text":
-                # input_text の値は秘密情報になり得る（mode=password 等）ため返さない。
-                # list_managed_helpers 側のマスクと同方針（2026-11-20 H2 再監査 P1:
-                # カタログ経由の迂回を塞ぐ）
-                state_value = "***" if state_value is not None else None
+            # state（現在値）は返さない。返却リストに載っていること自体が
+            # 「許可リストにあり、HA に実在する」ことの確認になる（v0.7.5）。
+            # 値を読みたい場合は Varco-JIT の Grant 経由で行うこと。
             item = {
                 "entity_id": eid,
                 "friendly_name": attrs.get("friendly_name"),
@@ -302,7 +307,6 @@ class CatalogService:
                 "floor_id": org.floor_id,
                 "floor_name": org.floor_name,
                 "labels": [{"id": lid, "name": name} for lid, name in org.labels],
-                "state": state_value,
                 "tags": list(entry.tags),
                 "history_level": entry.history_level,
             }
