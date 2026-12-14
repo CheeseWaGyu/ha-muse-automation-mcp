@@ -146,7 +146,7 @@ def main() -> None:
 
     servers = [_Server(cfg(app, settings.host, settings.port))]
     if settings.deploy_enabled:  # 承認 UI はデプロイ有効時のみ（別ポート・別認証）
-        ui = create_ui_app(settings, svc.proposals, ha, approver)
+        ui = create_ui_app(settings, svc.proposals, ha, approver, catalog=svc.catalog)
         servers.append(_Server(cfg(ui, settings.ui_host, settings.ui_port)))
         log.info("承認 UI: %s:%s（%s）", settings.ui_host, settings.ui_port,
                  "Ingress" if settings.mode == "addon" else "Basic 認証・承認用トークン")

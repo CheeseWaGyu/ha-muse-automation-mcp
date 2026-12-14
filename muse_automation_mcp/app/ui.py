@@ -13,6 +13,7 @@ import hmac
 import html
 import logging
 import secrets
+from datetime import datetime, timezone
 from urllib.parse import parse_qs
 
 import yaml
@@ -22,6 +23,10 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 from starlette.routing import Route
 
 from .config import Settings
+from .describe import (MODE_JA, describe_actions,
+                       describe_condition, describe_list, describe_trigger,
+                       entity_ref, helper_rows, summarize_automation,
+                       summarize_script)
 from .ha_client import HAClient, HAError
 from .proposals import KIND_LABEL, PROPOSAL_ID_RE, ProposalService
 
@@ -52,11 +57,58 @@ button{font:inherit;padding:10px 18px;border-radius:8px;border:1px solid var(--b
 button.ok{background:var(--ok);color:#fff;border-color:var(--ok)}button.ng{background:transparent;color:var(--ng);border-color:var(--ng)}
 input[type=text]{font:inherit;width:100%;box-sizing:border-box;padding:8px;border-radius:8px;border:1px solid var(--bd);background:var(--bg);color:var(--fg)}
 ul{padding-left:1.2em}.err{color:var(--ng)}.warn-note{color:var(--warn);font-weight:600}
+ol{padding-left:1.4em}li{margin:.35em 0}li>ul,li>ol{margin:.2em 0}
+.summary-card{border-left:4px solid var(--pri);font-size:1.02rem;line-height:1.7}
+.warn-card{border-left:4px solid var(--warn)}
+.danger-card{border-left:4px solid var(--ng)}
+.ok-card{border-left:4px solid var(--ok)}
+.ent code{font-size:.82em;color:var(--mut)}
+.row-summary{margin-top:4px;line-height:1.6}
+details{margin:10px 0}summary{cursor:pointer;color:var(--pri);font-weight:600;padding:6px 0}
+.ent-card{padding:10px 14px}
+.ent-head{display:flex;flex-wrap:wrap;gap:8px;align-items:baseline}
+.ent-state{margin-left:auto}
+table.kv{border-collapse:collapse;margin:8px 0}
+table.kv th,table.kv td{text-align:left;padding:5px 14px 5px 0;vertical-align:top}
+table.kv th{color:var(--mut);font-weight:600;white-space:nowrap}
+.meta-line{line-height:1.9}
 """
 
 
 def _esc(x) -> str:
     return html.escape("" if x is None else str(x), quote=True)
+
+
+def _parse_time(value: str) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _fmt_time(value: str) -> str:
+    dt = _parse_time(value)
+    if dt is None:
+        return str(value)[:16]
+    return dt.strftime("%Y-%m-%d %H:%M") + (" UTC" if dt.tzinfo else "")
+
+
+def _relative(value: str, *, future_label: str = "あと", past_label: str = "前") -> str:
+    dt = _parse_time(value)
+    if dt is None:
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    seconds = (dt - datetime.now(timezone.utc)).total_seconds()
+    future = seconds >= 0
+    seconds = abs(seconds)
+    if seconds < 3600:
+        amount = f"{max(1, round(seconds / 60))}分"
+    elif seconds < 86400:
+        amount = f"{seconds / 3600:.1f}".rstrip("0").rstrip(".") + "時間"
+    else:
+        amount = f"{seconds / 86400:.1f}".rstrip("0").rstrip(".") + "日"
+    return f"{future_label}{amount}" if future else f"{amount}{past_label}"
 
 
 def _page(title: str, body: str, base: str) -> HTMLResponse:
@@ -105,7 +157,8 @@ class UIAuthMiddleware:
 
 
 def create_ui_app(settings: Settings, proposals: ProposalService, ha: HAClient,
-                  approver_token: str = "") -> Starlette:
+                  approver_token: str = "", catalog=None) -> Starlette:
+    # catalog: CatalogService（entity 説明文の表示用。無くても UI は動く）
     csrf_secret = secrets.token_bytes(32)  # プロセスごとに変わる（再起動後は画面の再読み込みが必要）
 
     def csrf(pid: str) -> str:
@@ -125,24 +178,58 @@ def create_ui_app(settings: Settings, proposals: ProposalService, ha: HAClient,
         data = parse_qs((await req.body()).decode("utf-8", "replace"), keep_blank_values=True)
         return {k: v[0] for k, v in data.items()}
 
+    def catalog_entries() -> dict:
+        try:
+            return catalog.allowlist() if catalog is not None else {}
+        except Exception:
+            return {}
+
+    def proposal_summary(r: dict, names: dict, entries: dict) -> str:
+        kind = r.get("kind", "deploy")
+        d = r.get("definition") or {}
+        if kind == "deploy":
+            return summarize_automation(d, names, entries)
+        if kind == "script_deploy":
+            return summarize_script(d, names, entries)
+        if kind == "helper_deploy":
+            domain = str(r["automation_id"]).split(".", 1)[0]
+            rows = dict(helper_rows(domain, d))
+            return f'{_esc(rows.get("種類", domain))}ヘルパー「{_esc(d.get("name") or r["alias"])}」を作成します。'
+        if kind in ("delete", "script_delete", "helper_delete"):
+            noun = {"script_delete": "スクリプト", "helper_delete": "ヘルパー"}.get(kind, "オートメーション")
+            return f'この{noun}を削除します（削除前にバックアップを取ります）。'
+        if kind == "rollback":
+            target = (r.get("payload") or {}).get("target")
+            return ("直近の操作を取り消し、このオートメーションを削除します。" if target is None
+                    else "直近の操作を取り消し、バックアップの定義で再作成します。")
+        return ""
+
     async def index(req: Request) -> Response:
         base = base_of(req)
         recs = proposals.store.all()[:50]
         pend = [r for r in recs if r["status"] == "pending"]
         rest = [r for r in recs if r["status"] != "pending"]
+        entries = catalog_entries()
 
         def row(r: dict) -> str:
             kind = r.get("kind", "deploy")
+            summary = proposal_summary(r, {}, entries)
+            expiry = (f' ・ 期限 {_esc(_fmt_time(r["expires_at"]))}（{_esc(_relative(r["expires_at"]))}）'
+                      if r["status"] == "pending" else "")
+            warns = len(r.get("warnings") or [])
+            warn = f' ・ <span class="warn-note">警告 {warns}件</span>' if warns else ""
             return (f'<div class="card"><a href="{_esc(base)}/p/{_esc(r["proposal_id"])}">'
                     f'<b>{_esc(r["alias"])}</b></a> '
                     f'<span class="badge k-{_esc(kind)}">{_esc(KIND_LABEL.get(kind, kind))}</span> '
                     f'<span class="badge {_esc(r["status"])}">{_esc(STATUS_LABEL.get(r["status"], r["status"]))}</span>'
-                    f'<div class="mut">{_esc(r["automation_id"])} ・ 提案 {_esc(r["created_at"][:16])}'
-                    f'{" ・ 期限 " + _esc(r["expires_at"][:16]) if r["status"] == "pending" else ""}</div></div>')
+                    f'<div class="row-summary">{summary}</div>'
+                    f'<div class="mut"><code>{_esc(r["automation_id"])}</code> ・ 提案 {_esc(_fmt_time(r["created_at"]))}'
+                    f'（{_esc(_relative(r["created_at"]))}）{expiry}{warn}</div></div>')
 
         body = "<h1>Muse オートメーション承認</h1>"
-        body += f"<h2>承認待ち（{len(pend)}）</h2>" + ("".join(map(row, pend)) or '<p class="mut">ありません</p>')
-        body += "<h2>履歴</h2>" + ("".join(map(row, rest)) or '<p class="mut">ありません</p>')
+        body += (f"<h2>承認待ち（{len(pend)}）</h2>"
+                 + ("".join(map(row, pend)) or '<p class="mut">承認待ちの提案はありません</p>'))
+        body += "<h2>履歴</h2>" + ("".join(map(row, rest)) or '<p class="mut">まだ履歴はありません</p>')
         return _page("Muse 承認", body, base)
 
     async def detail(req: Request) -> Response:
@@ -162,52 +249,120 @@ def create_ui_app(settings: Settings, proposals: ProposalService, ha: HAClient,
                     names[st["entity_id"]] = (st.get("attributes", {}).get("friendly_name"), ref_state)
         except HAError:
             pass
-        ents = "".join(
-            f'<li><code>{_esc(e)}</code> {_esc(names.get(e, ("", ""))[0])} '
-            f'<span class="mut">現在: {_esc(names.get(e, ("", "?"))[1])}</span></li>'
-            for e in rec["referenced_entities"]) or "<li>なし</li>"
+        entries = catalog_entries()
         d = rec["definition"]
         kind = rec.get("kind", "deploy")
         kind_label = KIND_LABEL.get(kind, kind)
         yml = lambda v: _esc(yaml.safe_dump(v, allow_unicode=True, sort_keys=False).rstrip())
+        summary = proposal_summary(rec, names, entries)
+
+        def entity_cards() -> str:
+            if not rec["referenced_entities"]:
+                return '<p class="mut">なし</p>'
+            cards = []
+            for e in rec["referenced_entities"]:
+                friendly, state = names.get(e, (None, "?"))
+                entry = entries.get(e)
+                desc = getattr(entry, "description", None)
+                tags = getattr(entry, "tags", ()) or ()
+                head = entity_ref(e, names, entries)
+                state_html = (f'<span class="badge ent-state">現在: {_esc(state)}</span>'
+                              if state is not None else "")
+                desc_html = ""
+                if desc:
+                    desc_html = (f'<details><summary>カタログの説明</summary>'
+                                 f'<p>{_esc(desc)}</p></details>')
+                elif entry is not None:
+                    desc_html = '<p class="mut">カタログに説明文は未記入です</p>'
+                else:
+                    desc_html = '<p class="mut">カタログ未登録のエンティティです</p>'
+                tag_html = (" ".join(f'<span class="badge">{_esc(t)}</span>' for t in tags)
+                            if tags else "")
+                cards.append(f'<div class="card ent-card"><div class="ent-head">{head}'
+                             f'{state_html}</div>{desc_html}{tag_html}</div>')
+            return "".join(cards)
+
+        def yaml_details(label: str, value) -> str:
+            return (f'<details><summary>{_esc(label)}</summary>'
+                    f'<pre>{yml(value)}</pre></details>')
+
+        def automation_sections(definition: dict) -> str:
+            out = ('<h2>いつ（トリガー）</h2>'
+                   + describe_list(definition.get("triggers") or definition.get("trigger"),
+                                   describe_trigger, names, entries))
+            conditions = definition.get("conditions") or definition.get("condition")
+            if conditions:
+                out += ('<h2>条件（すべて満たしたときだけ実行）</h2>'
+                        + describe_list(conditions, describe_condition, names, entries))
+            out += ('<h2>何をする（アクション）</h2>'
+                    + describe_actions(definition.get("actions") or definition.get("action"),
+                                       names, entries))
+            mode = definition.get("mode")
+            if mode:
+                out += f'<p class="mut">実行モード: {_esc(MODE_JA.get(mode, mode))}</p>'
+            return out
+
         warns = "".join(f'<li>{_esc(w["message"])}</li>' for w in rec["warnings"])
+        expiry = (f' ・ 期限 {_esc(_fmt_time(rec["expires_at"]))}（{_esc(_relative(rec["expires_at"]))}）'
+                  if rec["status"] == "pending" else "")
         body = (f'<h1>{_esc(rec["alias"])}</h1>'
-                f'<p><span class="badge {_esc(rec["status"])}">{_esc(STATUS_LABEL.get(rec["status"]))}</span> '
-                f'<span class="badge k-{_esc(kind)}">{_esc(kind_label)}</span> '
-                f'<span class="mut">{_esc(rec["automation_id"])} ・ 提案 {_esc(rec["created_at"][:16])} ・ '
-                f'期限 {_esc(rec["expires_at"][:16])}</span></p>'
-                f'<p>{_esc(d.get("description"))}</p>'
-                f'<h2>関係するエンティティ</h2><ul>{ents}</ul>'
-                + (f'<h2>警告</h2><ul>{warns}</ul>' if warns else ""))
+                f'<p class="meta-line"><span class="badge {_esc(rec["status"])}">{_esc(STATUS_LABEL.get(rec["status"]))}</span> '
+                f'<span class="badge k-{_esc(kind)}">{_esc(kind_label)}</span><br>'
+                f'<span class="mut"><code>{_esc(rec["automation_id"])}</code> ・ '
+                f'提案 {_esc(_fmt_time(rec["created_at"]))}（{_esc(_relative(rec["created_at"]))}）{expiry}</span></p>'
+                f'<div class="card summary-card"><b>この提案で起きること</b><br>{summary}</div>')
+        if d.get("description"):
+            body += f'<p>{_esc(d.get("description"))}</p>'
+        if warns:
+            body += (f'<div class="card warn-card"><b>⚠ 警告（承認前に確認してください）</b>'
+                     f'<ul>{warns}</ul></div>')
+        body += '<h2>関係するエンティティ</h2>' + entity_cards()
         if kind == "deploy":
-            body += (
-                f'<h2>トリガー（いつ）</h2><pre>{yml(d["triggers"])}</pre>'
-                + (f'<h2>条件</h2><pre>{yml(d["conditions"])}</pre>' if d.get("conditions") else "")
-                + f'<h2>アクション（何をする）</h2><pre>{yml(d["actions"])}</pre>'
-                + f'<h2>定義全体（承認対象の全フィールド）</h2><pre>{yml(d)}</pre>'
-                + f'<p class="mut">モード: {_esc(d.get("mode"))} ・ 内容ハッシュ: <code>{_esc(rec["definition_hash"][:16])}…</code></p>')
+            body += automation_sections(d)
+            body += yaml_details("定義全体（承認対象の全フィールド・YAML）", d)
+            body += (f'<p class="mut">内容ハッシュ: <code>{_esc(rec["definition_hash"][:16])}…</code></p>')
             approve_text, approve_button = "この内容で HA にオートメーションを作成し、有効にします。", "承認してデプロイ"
         elif kind == "script_deploy":
-            body += (
-                f'<h2>実行内容（sequence）</h2><pre>{yml(d["sequence"])}</pre>'
-                + (f'<h2>フィールド</h2><pre>{yml(d["fields"])}</pre>' if d.get("fields") else "")
-                + f'<h2>定義全体（承認対象の全フィールド）</h2><pre>{yml(d)}</pre>'
-                + f'<p class="mut">モード: {_esc(d.get("mode"))} ・ 内容ハッシュ: <code>{_esc(rec["definition_hash"][:16])}…</code></p>')
+            body += ('<h2>実行内容（sequence）</h2>'
+                     + describe_actions(d.get("sequence"), names, entries))
+            if d.get("fields"):
+                rows = "".join(
+                    f'<tr><th>{_esc(k)}</th><td>{_esc((v or {}).get("description") or "")}'
+                    f'{"（必須）" if (v or {}).get("required") else ""}</td></tr>'
+                    for k, v in d["fields"].items() if isinstance(v, dict))
+                body += f'<h2>フィールド（引数）</h2><table class="kv">{rows}</table>'
+            if d.get("mode"):
+                body += f'<p class="mut">実行モード: {_esc(MODE_JA.get(d["mode"], d["mode"]))}</p>'
+            body += yaml_details("定義全体（承認対象の全フィールド・YAML）", d)
+            body += (f'<p class="mut">内容ハッシュ: <code>{_esc(rec["definition_hash"][:16])}…</code></p>')
             approve_text, approve_button = "この内容で HA にスクリプトを作成します。", "承認してスクリプトを作成"
         elif kind == "helper_deploy":
-            body += (
-                f'<h2>作成されるヘルパー</h2><pre>{yml(d)}</pre>'
-                + f'<p class="mut">entity_id: <code>{_esc(rec["automation_id"])}</code> ・ '
-                  f'内容ハッシュ: <code>{_esc(rec["definition_hash"][:16])}…</code></p>')
+            domain = str(rec["automation_id"]).split(".", 1)[0]
+            rows = "".join(f'<tr><th>{_esc(k)}</th><td>{_esc(v)}</td></tr>'
+                           for k, v in helper_rows(domain, d))
+            body += (f'<h2>作成されるヘルパー</h2><table class="kv">{rows}</table>'
+                     + yaml_details("定義全体（YAML）", d)
+                     + f'<p class="mut">entity_id: <code>{_esc(rec["automation_id"])}</code> ・ '
+                       f'内容ハッシュ: <code>{_esc(rec["definition_hash"][:16])}…</code></p>')
             approve_text, approve_button = "この内容で HA にヘルパーを作成します。", "承認してヘルパーを作成"
         elif kind in ("delete", "script_delete", "helper_delete"):
             noun = {"script_delete": "スクリプト", "helper_delete": "ヘルパー"}.get(kind, "オートメーション")
             body += (
-                '<h2>削除対象の定義（提案時点）</h2>'
-                f'<p class="err">承認すると、この{noun}を削除します。削除前にバックアップを取ります。'
-                '提案後に定義が変わっていた場合は削除しません。</p>'
-                + f'<pre>{yml(d)}</pre>'
-                + f'<p class="mut">内容ハッシュ: <code>{_esc(rec["definition_hash"][:16])}…</code></p>')
+                f'<div class="card danger-card"><b>削除の確認</b>'
+                f'<p>承認すると、この{noun}を削除します。削除前にバックアップを取ります。'
+                '提案後に定義が変わっていた場合は削除しません。</p></div>'
+                '<h2>削除対象の定義（提案時点）</h2>')
+            if kind == "delete":
+                body += automation_sections(d)
+            elif kind == "script_delete":
+                body += describe_actions(d.get("sequence"), names, entries)
+            else:
+                domain = str(rec["automation_id"]).split(".", 1)[0]
+                rows = "".join(f'<tr><th>{_esc(k)}</th><td>{_esc(v)}</td></tr>'
+                               for k, v in helper_rows(domain, d))
+                body += f'<table class="kv">{rows}</table>'
+            body += (yaml_details("定義全体（YAML）", d)
+                     + f'<p class="mut">内容ハッシュ: <code>{_esc(rec["definition_hash"][:16])}…</code></p>')
             approve_text, approve_button = f"この{noun}を削除します。", "承認して削除"
         else:  # rollback
             payload = rec.get("payload") or {}
@@ -217,17 +372,22 @@ def create_ui_app(settings: Settings, proposals: ProposalService, ha: HAClient,
                         "直近の操作を取り消し、下記の定義で再作成します（既に存在する場合は実行しません）。")
             body += (
                 '<h2>ロールバック内容</h2>'
-                + f'<p class="err">{_esc(effect)} 対象バックアップ: {_esc(payload.get("backup_timestamp"))} '
-                f'（{_esc(payload.get("backup_operation"))}）提案後に新しい操作があった場合は実行しません。</p>'
-                + (f'<h2>復元する定義</h2><pre>{yml(target)}</pre>' if target is not None else "")
-                + f'<p class="mut">内容ハッシュ: <code>{_esc(rec["definition_hash"][:16])}…</code></p>')
+                f'<div class="card danger-card"><p>{_esc(effect)}</p>'
+                f'<p class="mut">対象バックアップ: {_esc(payload.get("backup_timestamp"))} '
+                f'（{_esc(payload.get("backup_operation"))}）'
+                '提案後に新しい操作があった場合は実行しません。</p></div>')
+            if target is not None:
+                body += '<h2>復元する定義</h2>' + automation_sections(target)
+                body += yaml_details("復元する定義全体（YAML）", target)
+            body += (f'<p class="mut">内容ハッシュ: <code>{_esc(rec["definition_hash"][:16])}…</code></p>')
             approve_text, approve_button = "このロールバックを実行します。", "承認してロールバック"
         if rec["status"] == "pending":
             body += (
-                f'<div class="card"><form method="post" action="{_esc(base)}/p/{_esc(pid)}/approve">'
+                f'<div class="card ok-card"><form method="post" action="{_esc(base)}/p/{_esc(pid)}/approve">'
                 f'<input type="hidden" name="csrf" value="{csrf(pid)}">'
                 f'<input type="hidden" name="hash" value="{_esc(rec["definition_hash"])}">'
-                f'<p>{_esc(approve_text)}</p>'
+                f'<p><b>承認すると:</b> {_esc(approve_text)}</p>'
+                f'<p>{summary}</p>'
                 f'<button class="ok" type="submit">{_esc(approve_button)}</button></form></div>'
                 f'<div class="card"><form method="post" action="{_esc(base)}/p/{_esc(pid)}/reject">'
                 f'<input type="hidden" name="csrf" value="{csrf(pid)}">'
