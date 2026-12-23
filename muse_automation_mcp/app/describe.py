@@ -190,6 +190,11 @@ def describe_trigger(t: Any, names: Names, catalog: Catalog) -> str:
         offset = f"（オフセット {esc(_value(t['offset']))}）" if t.get("offset") else ""
         return disabled + f"{esc(event)}のとき{offset}" + alias
     if kind == "event":
+        if t.get("event_type") == "mobile_app_notification_action":
+            action = (t.get("event_data") or {}).get("action") \
+                if isinstance(t.get("event_data"), dict) else None
+            return (disabled + "スマホ通知のボタン "
+                    f"<code>{esc(action)}</code> が押されたとき" + alias)
         return (disabled + f"イベント <code>{esc(t.get('event_type'))}</code> "
                 "が発生したとき" + alias)
     if kind == "zone":

@@ -261,6 +261,11 @@ class AutomationValidator:
             p = f"{path}[{i}]"
             if not isinstance(t, dict) or not isinstance(t.get("trigger"), str):
                 ctx.err("invalid_trigger", p, "トリガーは `trigger:` キー（種別）を持つオブジェクトである必要があります")
+            elif t["trigger"] == "event":
+                ok, reason = self._policy.get().check_event_trigger(
+                    t.get("event_type"), t.get("event_data"))
+                if not ok:
+                    ctx.err("trigger_not_allowed", p, reason)
             elif t["trigger"] not in allowed:
                 ctx.err("trigger_not_allowed", p,
                         f"トリガー種別 {t['trigger']!r} は許可されていません（許可: {sorted(allowed)}）")

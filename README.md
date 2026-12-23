@@ -393,7 +393,9 @@ entities:
 既定の許可: 対象 entity と同じドメインのサービス（`light.turn_on` で light を操作等）と
 `persistent_notification.create/dismiss`。それ以外（`homeassistant.turn_on`、`script.*` 等）や
 `webhook` / `event` トリガーは、`policy.yaml` の `extra_allowed_services` / `extra_allowed_trigger_types` に
-**明示した場合のみ**許可されます。また `lock.*` / `alarm_control_panel.*`（物理的に影響が大きい）と
+**明示した場合のみ**許可されます。例外として、スマホ通知のボタン押下で発火する
+`event` トリガー（`event_type: mobile_app_notification_action`、`event_data.action` の明示が必須）だけは
+v0.7.7 から既定で許可されます（アクション付き通知のはい/いいえボタン用）。また `lock.*` / `alarm_control_panel.*`（物理的に影響が大きい）と
 `notify.*`（通知先によっては HA から外部へ送信できるため）は、同ドメインでも既定では許可されず、
 `extra_allowed_services` にサービス単位（例: `lock.unlock`、`notify.mobile_app_my_phone`）で明示した場合のみ許可されます。
 この3ドメインではワイルドカード（`lock.*`、`notify.*` 等）は効きません。完全なサービス名だけが有効です。

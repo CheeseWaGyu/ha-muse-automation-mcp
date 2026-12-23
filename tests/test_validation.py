@@ -220,6 +220,35 @@ async def test_event_trigger_denied_by_default(svc, settings):
     assert r2.valid, r2.errors
 
 
+async def test_notification_action_event_allowed_scoped(svc):
+    """mobile_app_notification_action は event_data.action 明示時のみ既定で許可（2026-12-22）。
+    他の event_type や action 無しは拒否。wait_for_trigger 内でも同じ判定。"""
+    ok = good_automation(triggers=[{
+        "trigger": "event", "event_type": "mobile_app_notification_action",
+        "event_data": {"action": "MUSE_YES"}}])
+    r = await svc.validator.validate(ok)
+    assert r.valid, r.errors
+    no_action = good_automation(triggers=[{
+        "trigger": "event", "event_type": "mobile_app_notification_action"}])
+    assert "trigger_not_allowed" in codes(await svc.validator.validate(no_action))
+    blank = good_automation(triggers=[{
+        "trigger": "event", "event_type": "mobile_app_notification_action",
+        "event_data": {"action": "  "}}])
+    assert "trigger_not_allowed" in codes(await svc.validator.validate(blank))
+    other = good_automation(triggers=[{
+        "trigger": "event", "event_type": "state_changed",
+        "event_data": {"action": "MUSE_YES"}}])
+    assert "trigger_not_allowed" in codes(await svc.validator.validate(other))
+    wait_ok = good_automation(actions=[{"wait_for_trigger": [{
+        "trigger": "event", "event_type": "mobile_app_notification_action",
+        "event_data": {"action": "MUSE_YES"}}], "timeout": "00:30:00"}])
+    r = await svc.validator.validate(wait_ok)
+    assert r.valid, r.errors
+    wait_bad = good_automation(actions=[{"wait_for_trigger": [{
+        "trigger": "event", "event_type": "my_event"}], "timeout": "00:30:00"}])
+    assert "trigger_not_allowed" in codes(await svc.validator.validate(wait_bad))
+
+
 def test_sensitive_domains_denied_by_default():
     """lock / alarm_control_panel は同ドメインでも既定拒否（運用指摘 2026-11-19）。"""
     from app.policy import Policy

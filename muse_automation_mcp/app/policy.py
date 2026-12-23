@@ -4,15 +4,20 @@ from __future__ import annotations
 import fnmatch
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from .yamlcache import YamlFile
 
 # 既定で許可するトリガー種別。event / webhook など外部から起動しうるものは既定で拒否し、
 # policy.yaml の extra_allowed_trigger_types に明示した場合のみ許可する（docs/DESIGN.md と一致）。
+# 例外は event トリガーのうち、所有者のスマホの通知ボタン押下でだけ発火する
+# mobile_app_notification_action のみ（event_type 限定。2026-12-22 所有者決定）。
+# それ以外の event_type は extra_allowed_trigger_types に 'event' を明示しない限り拒否する。
 DEFAULT_ALLOWED_TRIGGER_TYPES = frozenset(
     {"state", "numeric_state", "time", "time_pattern", "sun", "zone", "template",
      "homeassistant", "calendar"}
 )
+DEFAULT_ALLOWED_EVENT_TYPES = frozenset({"mobile_app_notification_action"})
 
 # 対象 entity が無くても既定で許可（動作確認手順で使う無害なもの）
 DEFAULT_ALLOWED_SERVICES = frozenset(
@@ -59,6 +64,23 @@ class Policy:
         if self.load_failed:
             return frozenset()
         return DEFAULT_ALLOWED_TRIGGER_TYPES | self.extra_allowed_trigger_types
+
+    def check_event_trigger(self, event_type: Any, event_data: Any) -> tuple[bool, str]:
+        """event トリガーの許可判定。既定では mobile_app_notification_action のみ、
+        かつ event_data.action（ボタン識別子）の明示がある場合だけ許可する。
+        extra_allowed_trigger_types に 'event' が明示されていれば従来どおり全て許可。"""
+        if self.load_failed:
+            return False, "policy.yaml の読み込みに失敗しているため全て拒否します"
+        if "event" in self.extra_allowed_trigger_types:
+            return True, ""
+        if event_type not in DEFAULT_ALLOWED_EVENT_TYPES:
+            return False, (f"event_type {event_type!r} は許可されていません"
+                           f"（既定で許可: {sorted(DEFAULT_ALLOWED_EVENT_TYPES)}）")
+        action = event_data.get("action") if isinstance(event_data, dict) else None
+        if not isinstance(action, str) or not action.strip():
+            return False, ("mobile_app_notification_action には event_data.action"
+                           "（通知ボタンの識別子）の明示が必要です")
+        return True, ""
 
     def _explicit(self, service: str) -> bool:
         if service in DEFAULT_ALLOWED_SERVICES:
