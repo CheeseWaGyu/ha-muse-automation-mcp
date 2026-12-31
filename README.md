@@ -395,14 +395,17 @@ entities:
 `webhook` / `event` トリガーは、`policy.yaml` の `extra_allowed_services` / `extra_allowed_trigger_types` に
 **明示した場合のみ**許可されます。例外として、スマホ通知のボタン押下で発火する
 `event` トリガー（`event_type: mobile_app_notification_action`、`event_data.action` の明示が必須）だけは
-v0.7.7 から既定で許可されます（アクション付き通知のはい/いいえボタン用）。また `lock.*` / `alarm_control_panel.*`（物理的に影響が大きい）と
+v0.7.7 から既定で許可されます（アクション付き通知のはい/いいえボタン用）。
+特定アドオンのイベントだけを通したい場合は、`extra_allowed_trigger_types` に `event` と書く
+（全 event_type 許可）代わりに、`extra_allowed_event_types` に正確な event_type を列挙できます
+（完全一致のみ、ワイルドカード入りは設定エラーで fail-closed。v0.7.8 から）。また `lock.*` / `alarm_control_panel.*`（物理的に影響が大きい）と
 `notify.*`（通知先によっては HA から外部へ送信できるため）は、同ドメインでも既定では許可されず、
 `extra_allowed_services` にサービス単位（例: `lock.unlock`、`notify.mobile_app_my_phone`）で明示した場合のみ許可されます。
 この3ドメインではワイルドカード（`lock.*`、`notify.*` 等）は効きません。完全なサービス名だけが有効です。
 カタログに lock / alarm / notify の entity を載せただけでは許可されません。`cover.*`（カーテン等）は同ドメイン許可のままです。
 個別に止めたいサービスは `denied_services`（fnmatch パターン可）に書けます。拒否は許可判定より優先し、
 同ドメインの既定許可・`extra_allowed_services`・既定許可サービスより先に効きます。
-`extra_allowed_services` / `denied_services` / `extra_allowed_trigger_types` は必ずリスト形式で書いてください
+`extra_allowed_services` / `denied_services` / `extra_allowed_trigger_types` / `extra_allowed_event_types` は必ずリスト形式で書いてください
 （1件でも `["..."]` 形式）。文字列のまま書くと設定エラーになり、**policy.yaml の読み込みに失敗した場合は
 既定許可には戻らず、すべてのサービスとトリガーを拒否する fail-closed 状態**になります
 （検証エラー `policy_load_failed`）。ファイル自体が無い場合は通常の既定ポリシーです。

@@ -27,4 +27,12 @@ denied_services: []
 # 既定で許可されるトリガー種別:
 #   state, numeric_state, time, time_pattern, sun, zone, template, homeassistant, calendar
 # event / webhook など外部から起動できる種別はここに書かない限り禁止です。
+# 例外: mobile_app_notification_action（通知ボタン、event_data.action 明示必須）は既定で許可。
 extra_allowed_trigger_types: []
+
+# event トリガーで許可する正確な event_type の列挙（完全一致のみ、ワイルドカード不可）。
+# 特定アドオンのイベントだけを通したい場合に使います。ここに書いた event_type 以外は拒否されます。
+extra_allowed_event_types: []
+#  - p2pquake_eew
+#  - p2pquake_quake
+#  - p2pquake_tsunami

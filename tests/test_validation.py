@@ -249,6 +249,32 @@ async def test_notification_action_event_allowed_scoped(svc):
     assert "trigger_not_allowed" in codes(await svc.validator.validate(wait_bad))
 
 
+async def test_extra_allowed_event_types_exact_list(svc, settings):
+    """extra_allowed_event_types は正確な event_type の列挙のみ許可（2026-12-31）。
+    列挙外は拒否、mobile_app の action 明示要件は列挙しても緩まない、
+    ワイルドカード入りは設定エラーで fail-closed（全拒否）になる。"""
+    a = good_automation(triggers=[{"trigger": "event", "event_type": "p2pquake_eew"}])
+    assert "trigger_not_allowed" in codes(await svc.validator.validate(a))
+    settings.policy_path.write_text(
+        "extra_allowed_event_types: ['p2pquake_eew', 'p2pquake_quake']\n",
+        encoding="utf-8")
+    r = await svc.validator.validate(a)
+    assert r.valid, r.errors
+    other = good_automation(triggers=[{"trigger": "event", "event_type": "p2pquake_tsunami"}])
+    assert "trigger_not_allowed" in codes(await svc.validator.validate(other))
+    settings.policy_path.write_text(
+        "extra_allowed_event_types: ['mobile_app_notification_action']\n",
+        encoding="utf-8")
+    no_action = good_automation(triggers=[{
+        "trigger": "event", "event_type": "mobile_app_notification_action"}])
+    assert "trigger_not_allowed" in codes(await svc.validator.validate(no_action))
+    settings.policy_path.write_text(
+        "extra_allowed_event_types: ['p2pquake_*']\n", encoding="utf-8")
+    assert "trigger_not_allowed" in codes(await svc.validator.validate(a))
+    # fail-closed: 通常の state トリガーも通らない
+    assert not (await svc.validator.validate(good_automation())).valid
+
+
 def test_sensitive_domains_denied_by_default():
     """lock / alarm_control_panel は同ドメインでも既定拒否（運用指摘 2026-11-19）。"""
     from app.policy import Policy
